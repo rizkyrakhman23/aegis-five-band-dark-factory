@@ -154,8 +154,51 @@ def finish(view: PlanView, chosen: list) -> list:
     return kept
 
 
-# The active policy. An optimized policy replaces this binding; `finish` still guards it.
-PLAN_POLICY: Callable[[PlanView], list] = baseline
+def days_until_next_window(deployment, day: int) -> int:
+    """The smallest k in 1..7 with (day + k) % 7 in the deployment's windows."""
+    return next(k for k in range(1, 8) if (day + k) % 7 in deployment.windows)
+
+
+def v3(view: PlanView) -> list:
+    """Group-closure policy: per (deployment, package) pick the released version that closes
+    the most weight (oldest on a tie), rank groups by that weight scaled for how long until the
+    deployment's next window, how close its exposures are to the fix-by cliff, and how likely
+    exploitation is, then take them greedily. `finish` fills any slots left (rule 4)."""
+    day = view.day
+    ranked = []
+    for deployment in view.windowed():
+        groups: dict = {}
+        for exposure in view.exposures_of(deployment.deployment_id):
+            groups.setdefault(exposure.package, []).append(exposure)
+        gap = days_until_next_window(deployment, day)
+        window_factor = 1 + 0.3 * (gap - 1) / 6
+        for package, exposures in groups.items():
+            running = vkey(exposures[0].version)
+            scored = [(view.weight(e), view.advisory(e.advisory_id), e) for e in exposures]
+            best_version, best_weight = None, 0
+            for version, text in view.newer(package, running):
+                closed = sum(w for w, adv, _ in scored if not inside(version, adv.parsed))
+                if closed > best_weight:
+                    best_version, best_weight = text, closed
+            if best_version is None:
+                continue
+            cliff = exploit = 0.0
+            for _w, adv, exposure in scored:
+                left = exposure.fix_by - day + 1
+                if left <= 7:
+                    cliff = max(cliff, 1.5 * (8 - max(0, left)) / 7)
+                if adv.exploited_day is not None and adv.exploited_day <= day:
+                    exploit = 1.0
+                else:
+                    exploit = max(exploit, min(1.0, adv.likelihood / 1000 * 5))
+            priority = best_weight * window_factor * (1 + cliff + exploit)
+            ranked.append((-priority, deployment.deployment_id, package, best_version))
+    ranked.sort()
+    return [upgrade(d, p, v) for _prio, d, p, v in ranked[:view.slots]]
+
+
+# The active policy. `finish` still guards it (rules 3 and 4).
+PLAN_POLICY: Callable[[PlanView], list] = v3
 
 
 def choose_plan(state, day: int, slots: int, policy: Optional[Callable] = None) -> list:
