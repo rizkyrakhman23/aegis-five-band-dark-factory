@@ -1,6 +1,6 @@
 Harness: OpenCode
-Model: nvidia/poolside/laguna-xs-2.1
-Provider: NVIDIA NIM (open-weight 262K ctx free API, 0.60s)
+Model: nvidia/poolside/laguna-xs-2.1 (stage 1), nvidia/minimaxai/minimax-m3.1-flash (stage 2 onwards)
+Provider: NVIDIA NIM (open-weight free API)
 Effort: medium
 
 # Seat Mandate: Release (Final Isolated Gate & Repository Hygiene Steward)
