@@ -1,5 +1,5 @@
 Harness: OpenCode
-Model: nvidia/poolside/laguna-xs-2.1 (stage 1), nvidia/minimaxai/minimax-m3.1-flash (stage 2 onwards)
+Model: nvidia/poolside/laguna-xs-2.1 (stage 1), nvidia/qwen/qwen4-35b-a3b (stage 2 onwards)
 Provider: NVIDIA NIM (open-weight free API)
 Effort: medium
 

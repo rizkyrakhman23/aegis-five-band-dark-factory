@@ -1,6 +1,6 @@
 Harness: OpenCode
-Model: nvidia/thinkingmachines/inkling-2-small
-Provider: NVIDIA NIM (open-weight 1M context free API)
+Model: nvidia/thinkingmachines/inkling-2-small (stage 1), nvidia/minimaxai/minimax-m3.1-flash (stage 2 onwards)
+Provider: NVIDIA NIM (open-weight free API)
 Effort: high
 
 # Seat Mandate: Auditor (Independent Spec-Auditor & Adversarial QA Breaker)

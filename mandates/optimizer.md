@@ -1,6 +1,6 @@
 Harness: OpenCode
-Model: nvidia/nvidia/nemotron-3-ultra-550b-a55b
-Provider: NVIDIA NIM (open-weight 550B MoE free API, 1.48s)
+Model: nvidia/nvidia/nemotron-3-ultra-550b-a55b (stage 1), nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b (stage 2 onwards)
+Provider: NVIDIA NIM (open-weight free API)
 Effort: high
 
 # Seat Mandate: Optimizer (Operations Research & Algorithmic Policy Engineer)
