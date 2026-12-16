@@ -40,14 +40,14 @@ python -m unittest discover -s tests -t .      # in-process checks, no sockets
 | Path | Role |
 |---|---|
 | `main.py` | entry point: open journal, rebuild state, serve |
-| `src/server.py` | threaded stdlib HTTP/1.1 keep-alive socket layer |
+| `src/server.py` | single-thread `selectors` event loop speaking keep-alive HTTP/1.1 (own request parser; 50 requests in flight are 50 short back-to-back requests, not 50 thread wake-ups) |
 | `src/api.py` | routing, auth (401), roles (403), path ids and body ids (404), body (422) in spec order |
 | `src/validation.py`, `src/versions.py` | strict schemas; ecosystems, version keys, ranges, names |
 | `src/engine.py` | one lock; repeated key -> stale time -> state; journaling; export/import |
 | `src/domain.py` | state and deterministic rules (exposures, scans, yanks, freezes, tokens, plans, summary) |
 | `src/releases.py` | per-package sorted release index with bit masks of the releases that close an advisory (yanked ones masked out) |
 | `src/policy.py` | the plan policy (`PLAN_POLICY`, `baseline` = the starting policy); `finish` enforces rules 3 and 4 on whatever a policy returns |
-| `src/storage.py` | checksummed append-only journal file, background group-commit `fdatasync` |
+| `src/storage.py` | checksummed append-only journal file: `append` only queues, a response's `wait` writes everything queued with one `write` (group commit), a background thread `fdatasync`s every 20 ms |
 | `src/ui/` | dashboard HTML/CSS/JS, inlined into one document at first request (nothing loaded from any other host) |
 
 ## Dashboard
@@ -65,7 +65,7 @@ reads again as well.
 Each accepted mutation, and each first response including refusals, is one journal record
 (`[len][crc32][json]`). The record is `write()`n before the response is sent, so it is in the
 kernel page cache and survives SIGKILL / `docker kill` / OOM of the process. A background thread
-`fdatasync`s the file continuously (group commit). Set `EXPOSURE_FSYNC=ack` to make every
+`fdatasync`s the file every 20 ms. Set `EXPOSURE_FSYNC=ack` to make every
 response wait for that flush as well (also safe against power loss).
 A torn tail record fails its checksum and is dropped at startup. Startup replays the journal,
 rebuilding state; the idempotency table keeps each response exactly as it was sent.

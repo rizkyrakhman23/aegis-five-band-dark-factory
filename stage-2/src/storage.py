@@ -1,10 +1,12 @@
 """Crash-durable persistence: a checksummed append-only journal with group commit.
 
 Every accepted mutation and every first response (refusals included, so retries can be
-replayed) is one journal record. A single writer thread appends all queued records with one
-write and one `fdatasync`, so concurrent requests share the flush, and a response is only sent
-after the flush that holds everything it depends on (`wait`): a SIGKILL never loses an answer
-the service has given.
+replayed) is one journal record. `append` only queues the record (the caller holds the engine
+lock, so queue order is the order the state changed) and the engine lock is released before any
+file I/O. Before a response is sent, its request calls `wait`, which writes everything queued so
+far with one `write` (whichever waiting request gets the file first writes for all of them, so a
+burst of 50 shares a few writes instead of queueing 50 behind the engine lock). A syncer thread
+flushes with `fdatasync`. A SIGKILL never loses an answer the service has given.
 
 Durability levels: see `Journal`.
 
@@ -30,6 +32,7 @@ CHUNK = 4 << 20            # allocation step as the log grows
 FIRST = 1 << 20            # room allocated after a reset or an import
 MAX_RECORD = 1 << 30
 _SYNC = getattr(os, "fdatasync", os.fsync)
+SYNC_INTERVAL = 0.02       # seconds between device flushes when responses do not wait for them
 
 
 def dumps(value) -> bytes:
@@ -99,10 +102,13 @@ class Journal:  # pylint: disable=too-many-instance-attributes
             else strict
         self._dir = os.path.dirname(os.path.abspath(path))
         os.makedirs(self._dir, exist_ok=True)
-        self._cond = threading.Condition()
-        self._fd_lock = threading.Lock()       # the file descriptor is swapped by `replace`
-        self._written = 0
-        self._synced = 0
+        self._cond = threading.Condition()     # syncer wake-ups and strict-mode waiters
+        self._fd_lock = threading.Lock()       # the file: its descriptor, end and writes
+        self._queue_lock = threading.Lock()    # the queue of records not yet written
+        self._pending: list = []
+        self._queued = 0                       # tickets issued
+        self._written = 0                      # tickets whose records are in the file
+        self._synced = 0                       # tickets flushed to the device
         try:
             os.unlink(path + ".new")           # a replacement that never became the journal
         except FileNotFoundError:
@@ -152,16 +158,39 @@ class Journal:  # pylint: disable=too-many-instance-attributes
     # --- writing -------------------------------------------------------------------------
 
     def append(self, row: dict) -> int:
-        """Write a journal row; returns its ticket (see `wait`)."""
-        blob = encode({"t": "row", "row": row})
-        with self._fd_lock:
+        """Queue a journal row; returns its ticket (see `wait`). Does no I/O."""
+        with self._queue_lock:
+            self._pending.append(row)
+            self._queued += 1
+            return self._queued
+
+    def _flush(self) -> None:
+        """Write every queued record with one write. The caller holds `_fd_lock`."""
+        with self._queue_lock:
+            batch, self._pending = self._pending, []
+            upto = self._queued
+        if not batch:
+            return
+        try:
+            blob = b"".join([encode({"t": "row", "row": row}) for row in batch])
             self._room(len(blob))
             _write_at(self._fd, blob, self._end)
-            self._end += len(blob)
-        return self._wrote()
+        except BaseException as error:  # pylint: disable=broad-exception-caught
+            # An answer must never outrun the file: if it cannot be written, die and let a
+            # restart recover what was acknowledged.
+            sys.stderr.write(f"journal write failed: {error!r}\n")
+            sys.stderr.flush()
+            os._exit(70)
+        self._end += len(blob)
+        self._written = upto
+        if self.strict:                # otherwise the syncer polls: no thread wake-up per write
+            with self._cond:
+                self._cond.notify_all()
 
     def replace(self, reset: Optional[dict], rows: list) -> None:
-        """Replace the whole journal (reset or import) atomically."""
+        """Replace the whole journal (reset or import) atomically. The caller holds the engine
+        lock, so nothing new is queued meanwhile."""
+        self.wait(self._queued)
         blob = encode({"t": "reset", "reset": reset}) + b"".join(
             encode({"t": "row", "row": row}) for row in rows)
         staging = self.path + ".new"
@@ -186,36 +215,40 @@ class Journal:  # pylint: disable=too-many-instance-attributes
                     time.sleep(0.01)
             self._fd = os.open(self.path, os.O_RDWR | getattr(os, "O_BINARY", 0))
             self._end, self._allocated = len(blob), len(blob) + FIRST
+            with self._queue_lock:
+                self._queued += 1
+                self._written = self._queued
+            ticket = self._queued
         if self.strict:
             self._sync_directory()
-        self.wait(self._wrote())
-
-    def _wrote(self) -> int:
         with self._cond:
-            self._written += 1
             self._cond.notify_all()
-            return self._written
+        self.wait(ticket)
 
     @property
     def issued(self) -> int:
-        """The ticket of the newest write."""
-        return self._written
+        """The ticket of the newest queued record."""
+        return self._queued
 
     def wait(self, ticket: int) -> None:
-        """Block until the write with `ticket` is flushed to the device (strict mode only;
-        otherwise a written record is already safe from a process kill)."""
-        if not self.strict or self._synced >= ticket:
-            return
-        with self._cond:
-            while self._synced < ticket:
-                self._cond.wait()
+        """Make the record with `ticket` (and every earlier one) part of the file, which is
+        already safe from a process kill; in strict mode also wait until it is flushed to the
+        device."""
+        if self._written < ticket:
+            with self._fd_lock:
+                if self._written < ticket:
+                    self._flush()
+        if self.strict and self._synced < ticket:
+            with self._cond:
+                while self._synced < ticket:
+                    self._cond.wait()
 
     def _syncer(self) -> None:
         try:
             while True:
                 with self._cond:
                     while self._written == self._synced:
-                        self._cond.wait()
+                        self._cond.wait(None if self.strict else SYNC_INTERVAL)
                     target = self._written
                 with self._fd_lock:
                     fd = os.dup(self._fd)      # flush without holding up appends

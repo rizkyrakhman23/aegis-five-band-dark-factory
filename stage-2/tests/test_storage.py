@@ -24,6 +24,7 @@ class JournalTests(unittest.TestCase):
         journal.replace({"r": 1}, [])
         for n in (1, 2, 3):
             journal.append(self.row(n))
+        journal.wait(journal.issued)               # what a response does before it is sent
         again = Journal(self.path)
         self.assertEqual(again.load(), ({"r": 1}, [self.row(1), self.row(2), self.row(3)]))
         if os.name != "nt":      # Windows cannot replace a file another handle still holds
@@ -33,7 +34,7 @@ class JournalTests(unittest.TestCase):
     def test_torn_tail_is_dropped_and_not_resurrected(self):
         journal = Journal(self.path)
         journal.replace({"r": 1}, [])
-        journal.append(self.row(1))
+        journal.wait(journal.append(self.row(1)))
         end = journal._end                               # pylint: disable=protected-access
         torn = encode({"t": "row", "row": self.row(2)})
         with open(self.path, "r+b") as handle:           # half a record, then a whole one
@@ -43,7 +44,7 @@ class JournalTests(unittest.TestCase):
             handle.write(encode({"t": "row", "row": self.row(3)}))
         again = Journal(self.path)
         self.assertEqual(again.load()[1], [self.row(1)])
-        again.append(self.row(4))
+        again.wait(again.append(self.row(4)))
         self.assertEqual([r["seq"] for r in Journal(self.path).load()[1]], [1, 4])
 
     def test_strict_mode_waits_for_the_flush(self):
