@@ -27,6 +27,7 @@ from .api import Api, Page
 MAX_BODY = 256 * 1024 * 1024
 MAX_HEAD = 64 * 1024            # request line and headers together
 READ_SIZE = 256 * 1024
+ROUTED_METHODS = frozenset(("GET", "POST", "PUT", "PATCH", "DELETE"))   # as in Stage 1
 REASONS = {status.value: status.phrase for status in HTTPStatus}
 
 
@@ -58,17 +59,20 @@ def parse_head(block: bytes):
 
 def chunked_body(buf: bytearray, start: int):
     """`(body, end)` of a complete chunked body that starts at `start`, or None if more input
-    is needed."""
+    is needed. Chunk extensions and trailers are accepted and ignored; framing that is not
+    `<hex size>[;ext] CRLF <data> CRLF` raises `BadRequest`."""
     chunks, at = [], start
     while True:
         eol = buf.find(b"\n", at)
         if eol < 0:
+            if len(buf) - at > MAX_HEAD:
+                raise BadRequest("bad chunk size")
             return None
-        try:
-            size = int(bytes(buf[at:eol]).split(b";")[0].strip() or b"0", 16)
-        except ValueError:
-            raise BadRequest("bad chunk size") from None
-        if size < 0 or size > MAX_BODY:
+        field = bytes(buf[at:eol]).split(b";")[0].strip()
+        if not field or len(field) > 16 or any(c not in b"0123456789abcdefABCDEF" for c in field):
+            raise BadRequest("bad chunk size")
+        size = int(field, 16)
+        if size > MAX_BODY:
             raise BadRequest("chunk too large")
         at = eol + 1
         if size == 0:                       # trailers end at a blank line
@@ -80,14 +84,16 @@ def chunked_body(buf: bytearray, start: int):
                 at = eol + 1
                 if not line:
                     return b"".join(chunks), at
-        if len(buf) < at + size + 1:
+        if len(buf) < at + size + 2:
             return None
         chunks.append(bytes(buf[at:at + size]))
         at += size
-        eol = buf.find(b"\n", at)           # the line break after the chunk data
-        if eol < 0:
-            return None
-        at = eol + 1
+        if buf[at:at + 2] == b"\r\n":
+            at += 2
+        elif buf[at:at + 1] == b"\n":
+            at += 1
+        else:
+            raise BadRequest("bad chunk framing")
 
 
 def render(status: int, document, keep: bool, method: str) -> bytes:
@@ -266,6 +272,11 @@ class Server:  # pylint: disable=too-many-instance-attributes
             connection = headers.get("connection", "").lower()
             keep = "close" not in connection if version == "HTTP/1.1" \
                 else "keep-alive" in connection
+            if method not in ROUTED_METHODS:         # Stage 1 answered these 501 and hung up
+                self._reply(conn, render(501, {"error": {
+                    "code": "not_implemented", "message": f"{method} is not supported"}},
+                    False, method), True)
+                return
             try:
                 status, document = self.api.handle(method, target, headers, raw)
             except Exception:  # pylint: disable=broad-exception-caught
