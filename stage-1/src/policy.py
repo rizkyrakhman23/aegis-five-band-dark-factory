@@ -197,8 +197,117 @@ def v3(view: PlanView) -> list:
     return [upgrade(d, p, v) for _prio, d, p, v in ranked[:view.slots]]
 
 
+# --- V4: exact delay cost --------------------------------------------------------------
+# Tunables, kept as module constants so every variant is reproducible.
+EXPLOIT_Q = 0.5          # P(not yet exploited advisory gets exploited) = min(1, likelihood/1000*Q)
+EXTRA_DAYS = 5           # days counted beyond the gap to the deployment's next window
+VERSION_MODE = "newest"  # tie-break among equally good targets: "oldest" or "newest"
+NEW_EXPOSURE_COST = 0.0  # lambda: charge for exposures a target version would open
+NEAR_BEST = 1.0          # accept the newest target closing at least this share of the best value
+PROPHYLAXIS = True       # spend slots left after closing exposures on moving packages to newest
+NEW_EXPOSURE_DAYS = 7    # days of weight a newly opened exposure is charged
+
+
+def _exploit_factor(advisory, day: int) -> float:
+    """The x10 factor of an advisory's weight on `day`, as an expectation if not yet exploited."""
+    if advisory.exploited_day is not None:
+        return 10.0 if advisory.exploited_day <= day else 1.0
+    return 1.0 + 9.0 * min(1.0, advisory.likelihood / 1000.0 * EXPLOIT_Q)
+
+
+def delay_cost(deployment, exposure, advisory, day: int, days: int) -> float:
+    """Weight the exposure accrues on `day .. day+days-1` if it stays open."""
+    base = deployment.criticality * advisory.severity * _exploit_factor(advisory, day)
+    late_from = max(day, exposure.fix_by + 1)
+    late_days = max(0, day + days - late_from)
+    return base * (days + 4 * late_days)
+
+
+def v4(view: PlanView) -> list:
+    """Rank (deployment, package) groups by the loss accrued until the deployment's next window
+    if the group is not upgraded today; the target is the newer release that closes the most
+    of that cost (less a charge for exposures it opens), ties by VERSION_MODE."""
+    day = view.day
+    held: dict = {}
+    ranked = []
+    for deployment in view.windowed():
+        groups: dict = {}
+        for exposure in view.exposures_of(deployment.deployment_id):
+            groups.setdefault(exposure.package, []).append(exposure)
+        days = days_until_next_window(deployment, day) + EXTRA_DAYS
+        for package, exposures in groups.items():
+            running = vkey(exposures[0].version)
+            costed = []
+            for exposure in exposures:
+                advisory = view.advisory(exposure.advisory_id)
+                costed.append((delay_cost(deployment, exposure, advisory, day, days), advisory))
+            open_ids = {e.advisory_id for e in exposures}
+            options = []
+            for version, text in view.newer(package, running):
+                closed = sum(c for c, adv in costed if not inside(version, adv.parsed))
+                if closed <= 0:
+                    continue
+                value = closed
+                if NEW_EXPOSURE_COST:
+                    key = (package, text)
+                    if key not in held:
+                        held[key] = view.holds(package, version)
+                    for advisory_id in held[key]:
+                        if advisory_id not in open_ids:
+                            adv = view.advisory(advisory_id)
+                            value -= NEW_EXPOSURE_COST * delay_cost(
+                                deployment, _Fresh(day + NEW_EXPOSURE_DAYS * 100), adv, day,
+                                NEW_EXPOSURE_DAYS)
+                options.append((value, closed, text))
+            best_version, best_cost = None, 0.0
+            if options:
+                top = max(o[0] for o in options)
+                good = [o for o in options if o[0] >= top * NEAR_BEST and o[0] > 0]
+                if good:
+                    pick = good[-1] if VERSION_MODE == "newest" else good[0]
+                    best_version, best_cost = pick[2], pick[1]
+            if best_version is not None:
+                ranked.append((-best_cost, deployment.deployment_id, package, best_version))
+    ranked.sort()
+    chosen = [upgrade(d, p, v) for _cost, d, p, v in ranked[:view.slots]]
+    if PROPHYLAXIS and len(chosen) < view.slots:
+        chosen += _prophylactic(view, {(u["deployment_id"], u["package"]) for u in chosen},
+                                view.slots - len(chosen))
+    return chosen
+
+
+def _prophylactic(view: PlanView, used: set, room: int) -> list:
+    """Slots no open exposure needs: move running packages to the newest release that opens no
+    exposure, most critical deployment first, so later advisories find them already fixed."""
+    safe: dict = {}
+    pool = []
+    for deployment in view.windowed():
+        for package, version in deployment.running.items():
+            if (deployment.deployment_id, package) in used:
+                continue
+            releases = view.state.releases.get(package)
+            if not releases:
+                continue
+            top = releases[-1]
+            if top[0] <= vkey(version):
+                continue
+            if package not in safe:
+                safe[package] = not view.holds(package, top[0])
+            if safe[package]:
+                pool.append((-deployment.criticality, deployment.deployment_id, package, top[1]))
+    pool.sort()
+    return [upgrade(d, p, v) for _c, d, p, v in pool[:room]]
+
+
+class _Fresh:  # pylint: disable=too-few-public-methods
+    """A just-opened exposure for costing: its fix-by lies far beyond the horizon."""
+
+    def __init__(self, fix_by: int):
+        self.fix_by = fix_by
+
+
 # The active policy. `finish` still guards it (rules 3 and 4).
-PLAN_POLICY: Callable[[PlanView], list] = v3
+PLAN_POLICY: Callable[[PlanView], list] = v4
 
 
 def choose_plan(state, day: int, slots: int, policy: Optional[Callable] = None) -> list:

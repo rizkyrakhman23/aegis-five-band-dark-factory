@@ -97,6 +97,9 @@ class Rules(Case):
         self.assertEqual(self.http("GET", "/exposures", "OPS")[1]["exposures"][0]["fix_by"], 7)
 
     def test_baseline_plan_ranks_by_weight_and_respects_windows_and_rule_4(self):
+        from src import policy
+        saved, policy.PLAN_POLICY = policy.PLAN_POLICY, policy.baseline
+        self.addCleanup(setattr, policy, "PLAN_POLICY", saved)
         for v in ("1.0.0", "1.0.5", "1.1.0", "1.2.0"):
             self.release(v)
         self.advise(severity=40)
@@ -111,6 +114,19 @@ class Rules(Case):
         self.assertEqual(len(plan["plan"]["upgrades"]), 3)
         self.assertEqual(self.plan(day=7, slots=1)[1]["error"]["code"], "already_planned")
         self.assertEqual(self.plan(day=8, slots=0)[1]["plan"]["upgrades"], [])
+
+    def test_active_policy_plans_are_legal_and_fill_slots(self):
+        for v in ("1.0.0", "1.0.5", "1.1.0", "1.2.0"):
+            self.release(v)
+        self.advise(severity=40)
+        for dep in ("d1", "d2", "d3"):
+            self.scan(dep, 0, libz="1.0.0")
+        upgrades = self.plan(day=0, slots=2)[1]["plan"]["upgrades"]
+        self.assertEqual(len(upgrades), 2)
+        self.assertEqual(len({u["deployment_id"] for u in upgrades}), 2)
+        self.assertTrue(all(u["version"] in ("1.1.0", "1.2.0") for u in upgrades))
+        rest = self.plan(day=7, slots=10)[1]["plan"]["upgrades"]
+        self.assertEqual(len(rest), 3)          # rule 4: nothing closing is left out
 
     def test_stale_time_and_max_day_only_rises_on_success(self):
         self.release("1.0.0", day=5)
