@@ -114,9 +114,10 @@ class Api:
                 return 200, Page(ui.page(), "text/html; charset=utf-8")
             if name == "dashboard_data":
                 return 200, self._dashboard_data(split.query, headers)
-            with engine.lock:
-                caller = engine.state.caller_of(self._token(headers))
-                ticket = engine.journal.issued
+            # dict reads are atomic: the lookups before the mutation need not queue on the
+            # engine lock (fewer lock hand-offs between the 50 threads of a burst)
+            caller = engine.state.caller_of(self._token(headers))
+            ticket = engine.journal.issued
             if caller is None:
                 raise ApiError(401, "unauthenticated", "missing or unknown token")
             kind = "team" if caller.startswith("team:") else caller
@@ -183,8 +184,7 @@ class Api:
         together, for the ops token only. Every outcome is a `200` (the page reads `ok`), so a
         wrong token is an on-page message and not a failed request in the browser's console."""
         engine = self.engine
-        with engine.lock:
-            caller = engine.state.caller_of(self._token(headers))
+        caller = engine.state.caller_of(self._token(headers))
         if caller is None:
             return {"ok": False, "reason": "unknown"}
         if caller != "ops":
@@ -231,9 +231,7 @@ class Api:
         if name in DEPLOYMENT_TARGET or name in ADVISORY_TARGET:
             known = engine.state.deployments if name in DEPLOYMENT_TARGET \
                 else engine.state.advisories
-            with engine.lock:
-                present = ident in known
-            if not present:
+            if ident not in known:
                 raise not_found("no such id")
         _, parser = COMMANDS[name]
         body = parser(_json(raw) if raw.strip() else None)
@@ -241,8 +239,7 @@ class Api:
             if body["team_id"] not in engine.state.team_ids:
                 raise not_found("no such team")
         if name in DEPLOYMENT_IN_BODY:
-            with engine.lock:
-                deployment = engine.state.deployments.get(body["deployment_id"])
+            deployment = engine.state.deployments.get(body["deployment_id"])
             if deployment is None or (caller.startswith("team:") and
                                       caller != f"team:{deployment.team_id}"):
                 raise not_found("no such deployment")
