@@ -1,0 +1,75 @@
+# Exposure — stage 2
+
+Pure Python 3.12 standard library: no `pip install`, no compiler, no network at build or run time.
+
+## Build and start
+
+```sh
+docker build -t exposure-stage2 .
+docker run --rm -e PORT=8080 -p 8080:8080 exposure-stage2
+```
+
+`GET http://localhost:8080/health` answers `200 {"status":"ok"}` as soon as the journal is
+replayed (well under a second for a full quarter). Open `http://localhost:8080/dashboard` for the
+operations dashboard (no token in the URL; paste the ops token into the page).
+
+State lives in `/data/journal.log` inside the container (`DATA_DIR` to relocate, or
+`EXPOSURE_JOURNAL` for the file itself). It survives `docker restart`, including `docker kill -s
+SIGKILL` followed by `docker start`; mount a volume on `/data` to keep it across `docker rm`.
+
+## Without Docker
+
+```sh
+PORT=8080 DATA_DIR=./data python main.py
+python -m unittest discover -s tests -t .      # in-process checks, no sockets
+```
+
+## What stage 2 adds
+
+| Surface | Where |
+|---|---|
+| Ecosystems `plain`, `wren`, `heron`, `crane`; a package is `(ecosystem, name)`; every record names its ecosystem | `src/versions.py`, `src/validation.py`, `src/domain.py` |
+| Per-ecosystem version grammar and order; two spellings of one version are one version (a version parses to a comparable key, and every rule compares keys) | `src/versions.py` |
+| Slots: upgrades of a non-`plain` package to one version share one slot | `src/policy.py` (`slot_cost`) |
+| `POST /yanks`, `POST /freezes` | `src/domain.py`, `src/api.py` |
+| Taking over a stage-1 export (`POST /_test/import`) | `src/engine.py` (`ACCEPTED_VERSIONS`, `strip_plain`) |
+| `GET /dashboard` (self-contained page) and `GET /dashboard/data` | `src/ui/`, `src/api.py` |
+
+## Layout
+
+| Path | Role |
+|---|---|
+| `main.py` | entry point: open journal, rebuild state, serve |
+| `src/server.py` | threaded stdlib HTTP/1.1 keep-alive socket layer |
+| `src/api.py` | routing, auth (401), roles (403), path ids and body ids (404), body (422) in spec order |
+| `src/validation.py`, `src/versions.py` | strict schemas; ecosystems, version keys, ranges, names |
+| `src/engine.py` | one lock; repeated key -> stale time -> state; journaling; export/import |
+| `src/domain.py` | state and deterministic rules (exposures, scans, yanks, freezes, tokens, plans, summary) |
+| `src/releases.py` | per-package sorted release index with bit masks of the releases that close an advisory (yanked ones masked out) |
+| `src/policy.py` | the plan policy (`PLAN_POLICY`, `baseline` = the starting policy); `finish` enforces rules 3 and 4 on whatever a policy returns |
+| `src/storage.py` | checksummed append-only journal file, background group-commit `fdatasync` |
+| `src/ui/` | dashboard HTML/CSS/JS, inlined into one document at first request (nothing loaded from any other host) |
+
+## Dashboard
+
+`/dashboard` needs no token. Paste the ops token and press **Open**: the page reads
+`GET /dashboard/data` (the summary and the first 50 exposures of the chosen ecosystem, read
+together, as `GET /summary` and `GET /exposures` would show them). Any other token — unknown or a
+team's — shows `dashboard-error` and no part of the fleet; the data endpoint answers `200` with
+`ok: false` in that case so a wrong token is a message on the page, not an error in the browser's
+console. **Refresh** reads again with the token and ecosystem in the page; changing the ecosystem
+reads again as well.
+
+## Durability model
+
+Each accepted mutation, and each first response including refusals, is one journal record
+(`[len][crc32][json]`). The record is `write()`n before the response is sent, so it is in the
+kernel page cache and survives SIGKILL / `docker kill` / OOM of the process. A background thread
+`fdatasync`s the file continuously (group commit). Set `EXPOSURE_FSYNC=ack` to make every
+response wait for that flush as well (also safe against power loss).
+A torn tail record fails its checksum and is dropped at startup. Startup replays the journal,
+rebuilding state; the idempotency table keeps each response exactly as it was sent.
+`GET /_test/export` is the reset body plus that journal with a checksum (format version 2);
+`POST /_test/import` replays it (or a stage-1, version 1, export: every package `plain`, the
+recorded responses kept byte for byte) against a fresh state and only swaps it in (atomic file
+replace) if every recorded response reproduces.

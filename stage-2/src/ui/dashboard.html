@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Exposure — fleet dashboard</title>
+<link rel="icon" href="data:,">
+<style>
+/*{{css}}*/
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="mark" aria-hidden="true"></span><h1>Exposure</h1><span class="tag">Fleet dashboard</span></div>
+  <p class="muted" id="clock-note">Operations view of open advisories across every deployment.</p>
+</header>
+
+<main>
+  <section class="card controls" aria-label="Connection">
+    <form id="connect" autocomplete="off">
+      <label class="field grow">
+        <span>Ops token</span>
+        <input data-testid="dashboard-token" id="token" type="text" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="Paste the ops token" aria-describedby="status">
+      </label>
+      <div class="actions">
+        <button type="submit" class="primary" data-testid="dashboard-open" id="open">Open</button>
+        <button type="button" data-testid="dashboard-refresh" id="refresh">Refresh</button>
+      </div>
+    </form>
+    <div id="error-host"></div>
+    <p id="status" class="status muted" role="status" aria-live="polite">Enter the ops token and press Open to read the fleet.</p>
+  </section>
+
+  <section id="fleet" hidden aria-label="Fleet">
+    <div class="kpis" id="kpis">
+      <article class="kpi"><h2>Day</h2><p class="num" data-testid="summary-day" id="k-day"></p><span class="sub">highest accepted</span></article>
+      <article class="kpi"><h2>Open exposures</h2><p class="num" data-testid="summary-open-exposures" id="k-open"></p><span class="sub">deployment × advisory</span></article>
+      <article class="kpi warn"><h2>Overdue</h2><p class="num" data-testid="summary-overdue" id="k-overdue"></p><span class="sub">past fix-by day</span></article>
+      <article class="kpi bad"><h2>Exploited, open</h2><p class="num" data-testid="summary-exploited-open" id="k-exploited"></p><span class="sub">exploit seen in the wild</span></article>
+      <article class="kpi"><h2>Risk</h2><p class="num" data-testid="summary-risk" id="k-risk"></p><span class="sub">sum of weights today</span></article>
+    </div>
+
+    <section class="card" aria-label="Exposures">
+      <div class="toolbar">
+        <label class="field">
+          <span>Ecosystem</span>
+          <select data-testid="exposures-ecosystem" id="ecosystem">
+            <option value="">All ecosystems</option>
+            <option value="plain">plain</option>
+            <option value="wren">wren</option>
+            <option value="heron">heron</option>
+            <option value="crane">crane</option>
+          </select>
+        </label>
+        <label class="field grow">
+          <span>Search these rows</span>
+          <input id="search" type="search" placeholder="deployment, advisory, package, version, state" autocomplete="off">
+        </label>
+        <div class="field">
+          <span>Sort by</span>
+          <div class="seg" role="group" aria-label="Sort rows">
+            <button type="button" data-sort="" class="on">Server order</button>
+            <button type="button" data-sort="due">Due</button>
+            <button type="button" data-sort="state">State</button>
+          </div>
+        </div>
+      </div>
+      <div class="head" aria-hidden="true"><span>Deployment</span><span>Advisory</span><span>Package</span><span>Version</span><span>Due</span><span>State</span></div>
+      <div id="exposures" data-testid="exposures"></div>
+      <p id="empty" class="empty" hidden>No open exposures here.</p>
+      <p id="more" class="muted foot" hidden></p>
+    </section>
+  </section>
+</main>
+<script>
+/*{{js}}*/
+</script>
+</body>
+</html>

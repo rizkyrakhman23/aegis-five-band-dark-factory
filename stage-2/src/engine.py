@@ -1,0 +1,209 @@
+"""The service core: one lock, one in-memory state, one journal.
+
+`Engine.mutate` is the single place where a state-changing request is decided, in the order of
+spec section 4 after the checks the API layer has made: repeated key (section 12), stale time
+(section 3), then the state the request needs. Every first response, refusals included, is
+journaled before it is sent, which is also what makes retries survive a restart.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import threading
+from typing import Callable, Optional
+
+from . import domain
+from .commands import ADVISORY_TARGET, COMMANDS, DEPLOYMENT_IN_BODY, DEPLOYMENT_TARGET
+from .errors import ApiError, conflict, validation
+from .storage import Journal
+from .validation import parse_reset
+
+FORMAT, FORMAT_VERSION = "exposure-state", 2
+ACCEPTED_VERSIONS = (1, 2)       # version 1: a stage-1 export (every package is `plain`)
+EMPTY_RESET = {"teams": [], "deployments": [], "feed_token": None, "scanner_token": None,
+               "ops_token": None}
+
+
+class ImportRefused(Exception):
+    """A document the service did not produce (or one that was damaged)."""
+
+
+def canonical(value) -> str:
+    """Canonical JSON for fingerprints and checksums."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def strip_plain(value):
+    """`value` without the `"ecosystem": "plain"` pairs a stage-1 service never wrote, at every
+    depth: stage-1 documents and stage-2 replays of them compare equal through it."""
+    if isinstance(value, dict):
+        return {k: strip_plain(v) for k, v in value.items()
+                if not (k == "ecosystem" and v == "plain")}
+    if isinstance(value, list):
+        return [strip_plain(v) for v in value]
+    return value
+
+
+def fingerprint(kind: str, target: Optional[str], body: dict) -> str:
+    """What makes two requests 'the same' for a repeated key: endpoint and body."""
+    return canonical([kind, target, body])
+
+
+class Engine:  # pylint: disable=too-many-instance-attributes
+    """State + journal behind a single lock."""
+
+    def __init__(self, journal: Journal, chooser: Optional[Callable] = None):
+        self.journal, self.chooser = journal, chooser
+        self.lock = threading.Lock()
+        reset, rows = journal.load()
+        self.reset_body = reset if reset is not None else EMPTY_RESET
+        self.state = domain.State(self.reset_body)
+        self.idem: dict = {}
+        self.rows: list = []
+        self._replay(self.state, self.idem, rows, verify=False)
+        self.rows = rows
+
+    # --- replay -----------------------------------------------------------------------------
+
+    @staticmethod
+    def _replay(state: domain.State, idem: dict, rows: list, verify: bool) -> None:
+        """Re-apply journal rows to `state`; with `verify` every row must reproduce the
+        response it recorded (up to the `plain` ecosystem a stage-1 row does not name). What the
+        service answered once is what a repeated key gets, so the idempotency table keeps the
+        recorded response, not the replayed one."""
+        for index, row in enumerate(rows, 1):
+            if verify and (not isinstance(row, dict) or row.get("seq") != index):
+                raise ImportRefused("journal out of order")
+            try:
+                kind, target, caller, key = row["kind"], row["target"], row["caller"], row["key"]
+                status, recorded = row["status"], row["response"]
+                allowed, parser = COMMANDS[kind]
+                body = parser(row["request"])
+                if verify:
+                    if caller.split(":")[0] not in allowed or not isinstance(key, str) \
+                            or not 1 <= len(key) <= 200 or (caller, key) in idem \
+                            or strip_plain(body) != strip_plain(row["request"]):
+                        raise ImportRefused("journal row is not valid")
+                    if (kind in DEPLOYMENT_TARGET and target not in state.deployments) or \
+                            (kind in ADVISORY_TARGET and target not in state.advisories) or \
+                            (kind not in DEPLOYMENT_TARGET + ADVISORY_TARGET and target):
+                        raise ImportRefused("journal row names an unknown id")
+                    if kind in DEPLOYMENT_IN_BODY and (
+                            body["deployment_id"] not in state.deployments or (
+                                caller.startswith("team:") and caller != "team:" + state.
+                                deployments[body["deployment_id"]].team_id)):
+                        raise ImportRefused("journal row names an unknown deployment")
+                upgrades = recorded["plan"]["upgrades"] if kind == "plan" and status == 201 \
+                    else None
+                got = Engine._decide(state, kind, target, body, upgrades, None)
+            except (KeyError, TypeError, AttributeError) as error:
+                if verify:
+                    raise ImportRefused(f"journal row is malformed: {error!r}") from error
+                raise
+            except ApiError as error:
+                if verify:
+                    raise ImportRefused(f"journal row does not replay: {error.code}") from error
+                raise
+            if verify and (got[0], strip_plain(got[1])) != (status, strip_plain(recorded)):
+                raise ImportRefused("a recorded response does not replay")
+            idem[(caller, key)] = (fingerprint(kind, target, body), status, recorded)
+
+    @staticmethod
+    def _decide(state, kind, target, body, upgrades, chooser) -> tuple:
+        """Stale time, then the command. Returns `(status, body)`; a refusal is a normal
+        outcome here (it is what gets recorded)."""
+        try:
+            if body["day"] < state.max_day:
+                raise conflict("stale_time", f"day {body['day']} is before {state.max_day}")
+            return domain.execute(state, kind, target, body, upgrades, chooser)
+        except ApiError as error:
+            if error.status != 409:
+                raise
+            return error.status, error.body()
+
+    # --- requests ---------------------------------------------------------------------------
+
+    def read(self, fn: Callable):
+        """Run a read against the state; the answer is only released once everything it may
+        show is durable."""
+        with self.lock:
+            result = fn(self.state)
+            ticket = self.journal.issued
+        self.journal.wait(ticket)
+        return result
+
+    def mutate(self, caller: str, key: str, kind: str, target: Optional[str], body: dict):
+        """Decide a validated state-changing request. Returns `(status, body)`; raises
+        `ApiError` only for `409 idempotency_key_reuse`."""
+        fp = fingerprint(kind, target, body)
+        with self.lock:
+            seen = self.idem.get((caller, key))
+            if seen is not None:
+                if seen[0] != fp:
+                    raise conflict("idempotency_key_reuse",
+                                   "that Idempotency-Key was used for a different request")
+                answer = seen[1], seen[2]
+            else:
+                answer = self._decide(self.state, kind, target, body, None, self.chooser)
+                row = {"seq": len(self.rows) + 1, "caller": caller, "key": key, "kind": kind,
+                       "target": target, "request": body, "status": answer[0],
+                       "response": answer[1]}
+                self.rows.append(row)
+                self.idem[(caller, key)] = (fp, answer[0], answer[1])
+                self.journal.append(row)
+            ticket = self.journal.issued
+        self.journal.wait(ticket)
+        return answer
+
+    # --- test endpoints -----------------------------------------------------------------------
+
+    def reset(self, body: dict) -> None:
+        """`POST /_test/reset`: the body is already validated."""
+        with self.lock:
+            self.journal.replace(body, [])
+            self.reset_body, self.state = body, domain.State(body)
+            self.idem, self.rows = {}, []
+
+    def export(self) -> dict:
+        """`GET /_test/export`."""
+        with self.lock:
+            content = {"reset": self.reset_body, "journal": list(self.rows)}
+            ticket = self.journal.issued
+        self.journal.wait(ticket)
+        return {"format": FORMAT, "version": FORMAT_VERSION, **content,
+                "checksum": hashlib.sha256(canonical(content).encode()).hexdigest()}
+
+    def import_document(self, document) -> None:
+        """`POST /_test/import`. Raises `ApiError` 422 and changes nothing for any document
+        this service did not produce."""
+        try:
+            reset, rows = self._verified(document)
+        except (ImportRefused, ApiError, KeyError, TypeError, ValueError, AttributeError,
+                RecursionError) as error:
+            raise validation(f"not an exposure state document: {error}") from error
+        state, idem = domain.State(reset), {}
+        try:
+            self._replay(state, idem, rows, verify=True)
+        except (ImportRefused, ApiError, KeyError, TypeError, ValueError, AttributeError) \
+                as error:
+            raise validation(f"state document does not replay: {error}") from error
+        with self.lock:
+            self.journal.replace(reset, rows)
+            self.reset_body, self.state, self.idem, self.rows = reset, state, idem, rows
+
+    @staticmethod
+    def _verified(document) -> tuple:
+        if not isinstance(document, dict) or set(document) != {
+                "format", "version", "reset", "journal", "checksum"}:
+            raise ImportRefused("wrong shape")
+        if document["format"] != FORMAT or document["version"] not in ACCEPTED_VERSIONS or \
+                isinstance(document["version"], bool):
+            raise ImportRefused("wrong format")
+        content = {"reset": document["reset"], "journal": document["journal"]}
+        if not isinstance(document["journal"], list) or document["checksum"] != \
+                hashlib.sha256(canonical(content).encode()).hexdigest():
+            raise ImportRefused("checksum mismatch")
+        reset = document["reset"]
+        if reset != EMPTY_RESET:
+            reset = parse_reset(reset)
+        return reset, document["journal"]
