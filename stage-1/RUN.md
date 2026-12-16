@@ -12,8 +12,8 @@ docker run --rm -e PORT=8080 -p 8080:8080 exposure-stage1
 `GET http://localhost:8080/health` answers `200 {"status":"ok"}` as soon as the journal is
 replayed (well under a second for a full quarter).
 
-State lives in `/data/exposure.sqlite3` inside the container (`DATA_DIR` to relocate, or
-`EXPOSURE_DB` for the file itself). It survives `docker restart`, including `docker kill -s
+State lives in `/data/journal.log` inside the container (`DATA_DIR` to relocate, or
+`EXPOSURE_JOURNAL` for the file itself). It survives `docker restart`, including `docker kill -s
 SIGKILL` followed by `docker start`; mount a volume on `/data` to keep it across `docker rm`.
 
 ## Without Docker
@@ -34,13 +34,17 @@ python -m unittest discover -s tests -t .      # in-process checks, no sockets
 | `src/engine.py` | one lock; repeated key -> stale time -> state; journaling; export/import |
 | `src/domain.py` | state and deterministic rules (exposures, scans, tokens, plans, summary) |
 | `src/policy.py` | the plan policy (`PLAN_POLICY`): baseline of spec section 14 behind `PlanView`; `finish` enforces rules 3 and 4 on whatever a policy returns |
-| `src/storage.py` | SQLite WAL (`synchronous=FULL`) append-only journal, group commit |
+| `src/storage.py` | checksummed append-only journal file, background group-commit `fdatasync` |
 
 ## Durability model
 
-Each accepted mutation, and each first response including refusals, is one journal row.
-A single writer thread commits queued rows together (one fsync for many requests); a response is
-sent only after the commit that contains everything it depends on. Startup replays the journal,
-which rebuilds the state and the idempotency table. `GET /_test/export` is the reset body plus
-that journal with a checksum; `POST /_test/import` replays it against a fresh state and only
-swaps it in (and journals it atomically) if every recorded response reproduces.
+Each accepted mutation, and each first response including refusals, is one journal record
+(`[len][crc32][json]`). The record is `write()`n before the response is sent, so it is in the
+kernel page cache and survives SIGKILL / `docker kill` / OOM of the process. A background thread
+`fdatasync`s the file continuously (group commit). Set `EXPOSURE_FSYNC=ack` to make every
+response wait for that flush as well (also safe against power loss; costs one device flush per
+response batch, which was 20-70 ms on the Docker Desktop VM used for development).
+A torn tail record fails its checksum and is dropped at startup. Startup replays the journal,
+rebuilding state and the idempotency table. `GET /_test/export` is the reset body plus that
+journal with a checksum; `POST /_test/import` replays it against a fresh state and only swaps it
+in (atomic file replace) if every recorded response reproduces.
