@@ -1,0 +1,320 @@
+"""Deterministic business rules: the state of the fleet and the commands that change it.
+
+Nothing here knows about HTTP, SQLite or locks. A command is a validated request body; applying
+it either returns the response `(status, body)` and mutates the state, or raises an `ApiError`
+that leaves the state untouched. The same commands replay a journal (see `engine`).
+"""
+from __future__ import annotations
+
+import bisect
+from dataclasses import dataclass, field
+from typing import Optional
+
+from . import policy as policy_module
+from .errors import ApiError, conflict, not_found
+from .versions import fix_days, inside, vkey
+
+ROLES = ("feed", "scanner", "ops")
+
+
+@dataclass
+class Deployment:
+    """A deployment as the reset gave it, changed by `changes`, and what its scan says runs."""
+    deployment_id: str
+    team_id: str
+    criticality: int
+    windows: list
+    running: dict = field(default_factory=dict)       # package -> version text
+    last_scan_day: Optional[int] = None
+
+
+@dataclass
+class Advisory:
+    """A published advisory with its ranges in both wire and comparable form."""
+    advisory_id: str
+    package: str
+    ranges: list                                       # as published (wire form)
+    parsed: list                                       # [(introduced|None, fixed|None)]
+    severity: int
+    likelihood: int
+    published_day: int
+    exploited_day: Optional[int] = None
+
+
+@dataclass
+class Exposure:
+    """One deployment exposed to one advisory, from the day it opened."""
+    deployment_id: str
+    advisory_id: str
+    package: str
+    version: str
+    opened_day: int
+    fix_by: int
+
+
+class State:  # pylint: disable=too-many-instance-attributes
+    """Everything the service knows, rebuilt from a reset body plus the journal."""
+
+    def __init__(self, reset: dict):
+        self.reset = reset
+        self.team_ids = {t["team_id"] for t in reset["teams"]}
+        self.token_of = {t["token"]: f"team:{t['team_id']}" for t in reset["teams"]}
+        for role in ROLES:
+            if reset[f"{role}_token"] is not None:      # None only before the first reset
+                self.token_of[reset[f"{role}_token"]] = role
+        self.current = {caller: token for token, caller in self.token_of.items()}
+        self.ever_held = set(self.token_of)
+        self.deployments = {
+            d["deployment_id"]: Deployment(d["deployment_id"], d["team_id"], d["criticality"],
+                                           list(d["windows"])) for d in reset["deployments"]}
+        self.releases: dict = {}          # package -> sorted [(version tuple, version text)]
+        self.released: set = set()        # {(package, version text)}
+        self.advisories: dict = {}
+        self.by_package: dict = {}        # package -> [advisory ids] in publication order
+        self.runners: dict = {}           # package -> {deployment ids that run it}
+        self.exposures: dict = {}         # (deployment id, advisory id) -> Exposure
+        self.by_deployment: dict = {d: {} for d in self.deployments}
+        self.order: list = []             # sorted (deployment id, advisory id)
+        self.plans: dict = {}             # day -> plan body
+        self.max_day = 0
+
+    # --- lookups -------------------------------------------------------------------------
+
+    def caller_of(self, token: str) -> Optional[str]:
+        """The caller a live token acts as, or None."""
+        return self.token_of.get(token)
+
+    def weight(self, exposure: Exposure, day: int) -> int:
+        """Spec section 11: an open exposure's weight on `day`."""
+        advisory = self.advisories[exposure.advisory_id]
+        deployment = self.deployments[exposure.deployment_id]
+        value = deployment.criticality * advisory.severity
+        if advisory.exploited_day is not None and advisory.exploited_day <= day:
+            value *= 10
+        if day > exposure.fix_by:
+            value *= 5
+        return value
+
+    # --- exposure bookkeeping ----------------------------------------------------------
+
+    def _open(self, deployment_id: str, advisory: Advisory, version: str, day: int) -> None:
+        exposure = Exposure(deployment_id, advisory.advisory_id, advisory.package, version,
+                            day, day + fix_days(advisory.severity))
+        key = (deployment_id, advisory.advisory_id)
+        self.exposures[key] = exposure
+        self.by_deployment[deployment_id][advisory.advisory_id] = exposure
+        bisect.insort(self.order, key)
+
+    def _close(self, deployment_id: str, advisory_id: str) -> None:
+        key = (deployment_id, advisory_id)
+        del self.exposures[key]
+        del self.by_deployment[deployment_id][advisory_id]
+        del self.order[bisect.bisect_left(self.order, key)]
+
+    def holding(self, running: dict) -> dict:
+        """{advisory id: (package, version text)} that a set of running packages is exposed to."""
+        found = {}
+        for package, version in running.items():
+            ids = self.by_package.get(package)
+            if not ids:
+                continue
+            at = vkey(version)
+            for advisory_id in ids:
+                if inside(at, self.advisories[advisory_id].parsed):
+                    found[advisory_id] = (package, version)
+        return found
+
+    def reconcile(self, deployment: Deployment, day: int) -> None:
+        """Open and close the exposures of a deployment after what it runs changed."""
+        holding = self.holding(deployment.running)
+        held = self.by_deployment[deployment.deployment_id]
+        for advisory_id in [a for a in held if a not in holding]:
+            self._close(deployment.deployment_id, advisory_id)
+        for advisory_id, (_package, version) in holding.items():
+            if advisory_id in held:
+                held[advisory_id].version = version
+            else:
+                self._open(deployment.deployment_id, self.advisories[advisory_id], version, day)
+
+
+# --- views --------------------------------------------------------------------------------
+
+def deployment_view(deployment: Deployment) -> dict:
+    """The `deployment` object of spec section 8."""
+    return {"deployment_id": deployment.deployment_id, "team_id": deployment.team_id,
+            "criticality": deployment.criticality, "windows": list(deployment.windows),
+            "packages": [{"package": p, "version": deployment.running[p]}
+                         for p in sorted(deployment.running)],
+            "last_scan_day": deployment.last_scan_day}
+
+
+def advisory_view(advisory: Advisory) -> dict:
+    """The `advisory` object of spec section 7."""
+    return {"advisory_id": advisory.advisory_id, "package": advisory.package,
+            "ranges": [dict(r) for r in advisory.ranges], "severity": advisory.severity,
+            "likelihood": advisory.likelihood, "published_day": advisory.published_day,
+            "exploited_day": advisory.exploited_day}
+
+
+def exposure_view(state: State, exposure: Exposure) -> dict:
+    """The exposure object of spec section 9."""
+    advisory = state.advisories[exposure.advisory_id]
+    return {"deployment_id": exposure.deployment_id, "advisory_id": exposure.advisory_id,
+            "package": exposure.package, "version": exposure.version,
+            "opened_day": exposure.opened_day, "fix_by": exposure.fix_by,
+            "exploited": advisory.exploited_day is not None,
+            "overdue": state.max_day > exposure.fix_by}
+
+
+def list_exposures(state: State, team_id: Optional[str], deployment_id: Optional[str],
+                   limit: int, after: Optional[tuple]) -> dict:
+    """`GET /exposures`: a page in (deployment id, advisory id) order, scoped to a team."""
+    order = state.order
+    start = bisect.bisect_right(order, after) if after else 0
+    if deployment_id is not None:
+        start = max(start, bisect.bisect_left(order, (deployment_id, "")))
+    rows, more = [], False
+    for index in range(start, len(order)):
+        key = order[index]
+        if deployment_id is not None and key[0] != deployment_id:
+            break
+        if team_id is not None and state.deployments[key[0]].team_id != team_id:
+            continue
+        if len(rows) == limit:
+            more = True
+            break
+        rows.append(exposure_view(state, state.exposures[key]))
+    return {"exposures": rows, "has_more": more}
+
+
+def summary(state: State) -> dict:
+    """`GET /summary`: the fleet as of the highest accepted day."""
+    day = state.max_day
+    overdue = exploited = risk = 0
+    for exposure in state.exposures.values():
+        if day > exposure.fix_by:
+            overdue += 1
+        if state.advisories[exposure.advisory_id].exploited_day is not None:
+            exploited += 1
+        risk += state.weight(exposure, day)
+    return {"day": day, "open_exposures": len(state.exposures), "overdue": overdue,
+            "exploited_open": exploited, "risk": risk}
+
+
+# --- commands -------------------------------------------------------------------------------
+
+def release(state: State, body: dict):
+    """`POST /releases`."""
+    package, text = body["package"], body["version"]
+    if (package, text) in state.released:
+        raise conflict("already_released", f"{package} {text} is already released")
+    state.released.add((package, text))
+    bisect.insort(state.releases.setdefault(package, []), (vkey(text), text))
+    return 201, {"release": {"package": package, "version": text, "day": body["day"]}}
+
+
+def advise(state: State, body: dict):
+    """`POST /advisories`: publish and open exposures of deployments that already run it."""
+    advisory_id = body["advisory_id"]
+    if advisory_id in state.advisories:
+        raise conflict("already_exists", f"advisory {advisory_id} exists")
+    parsed = [(vkey(r["introduced"]) if r["introduced"] is not None else None,
+               vkey(r["fixed"]) if r["fixed"] is not None else None) for r in body["ranges"]]
+    advisory = Advisory(advisory_id, body["package"], [dict(r) for r in body["ranges"]], parsed,
+                        body["severity"], body["likelihood"], body["day"])
+    state.advisories[advisory_id] = advisory
+    state.by_package.setdefault(advisory.package, []).append(advisory_id)
+    for deployment_id in sorted(state.runners.get(advisory.package, ())):
+        version = state.deployments[deployment_id].running[advisory.package]
+        if inside(vkey(version), parsed):
+            state._open(deployment_id, advisory, version, body["day"])  # pylint: disable=protected-access
+    return 201, {"advisory": advisory_view(advisory)}
+
+
+def flag_exploited(state: State, advisory_id: str, body: dict):
+    """`POST /advisories/{id}/exploited`."""
+    advisory = state.advisories[advisory_id]
+    if advisory.exploited_day is not None:
+        raise conflict("already_exploited", f"advisory {advisory_id} is already exploited")
+    advisory.exploited_day = body["day"]
+    return 200, {"advisory": advisory_view(advisory)}
+
+
+def scan(state: State, deployment_id: str, body: dict):
+    """`POST /deployments/{id}/scans`: the list replaces everything the deployment runs."""
+    packages = [(p["package"], p["version"]) for p in body["packages"]]
+    for package, version in packages:
+        if (package, version) not in state.released:
+            raise conflict("unknown_release", f"{package} {version} has not been released")
+    deployment = state.deployments[deployment_id]
+    new = dict(packages)
+    for package in deployment.running.keys() - new.keys():
+        state.runners[package].discard(deployment_id)
+    for package in new.keys() - deployment.running.keys():
+        state.runners.setdefault(package, set()).add(deployment_id)
+    deployment.running = new
+    deployment.last_scan_day = body["day"]
+    state.reconcile(deployment, body["day"])
+    return 200, {"deployment": deployment_view(deployment)}
+
+
+def change(state: State, deployment_id: str, body: dict):
+    """`POST /deployments/{id}/changes`: new criticality and/or windows from `day` on."""
+    deployment = state.deployments[deployment_id]
+    if "criticality" in body:
+        deployment.criticality = body["criticality"]
+    if "windows" in body:
+        deployment.windows = list(body["windows"])
+    return 200, {"deployment": deployment_view(deployment)}
+
+
+def new_token(state: State, body: dict):
+    """`POST /tokens`: give a caller a new token; its old one stops acting."""
+    token = body["token"]
+    if token in state.ever_held:
+        raise conflict("token_taken", "that token is or was held")
+    caller = body["role"] if "role" in body else f"team:{body['team_id']}"
+    state.token_of.pop(state.current.get(caller), None)
+    state.token_of[token] = caller
+    state.current[caller] = token
+    state.ever_held.add(token)
+    shown = {"role": body["role"]} if "role" in body else {"team_id": body["team_id"]}
+    return 200, {"token": {**shown, "day": body["day"]}}
+
+
+def plan(state: State, body: dict, upgrades: Optional[list] = None, chooser=None):
+    """`POST /plans`. A replay passes the `upgrades` it recorded; a live request asks the
+    policy (`chooser(view)`, default the baseline) and is held to rules 3 and 4."""
+    day, slots = body["day"], body["slots"]
+    if day in state.plans:
+        raise conflict("already_planned", f"day {day} already has a plan")
+    if upgrades is None:
+        upgrades = policy_module.choose_plan(state, day, slots, chooser)
+    elif policy_module.check_upgrades(state, day, slots, upgrades):
+        raise ApiError(422, "validation_failed", "recorded plan breaks the rules")
+    state.plans[day] = {"day": day, "slots": slots, "upgrades": upgrades}
+    return 201, {"plan": {"day": day, "slots": slots, "upgrades": [dict(u) for u in upgrades]}}
+
+
+def execute(state: State, kind: str, target: Optional[str], body: dict,
+            upgrades: Optional[list] = None, chooser=None):
+    """Apply one validated command. Raises `ApiError` (state untouched) or returns
+    `(status, body)` after raising the highest accepted day."""
+    if kind == "release":
+        result = release(state, body)
+    elif kind == "advisory":
+        result = advise(state, body)
+    elif kind == "exploited":
+        result = flag_exploited(state, target, body)
+    elif kind == "scan":
+        result = scan(state, target, body)
+    elif kind == "change":
+        result = change(state, target, body)
+    elif kind == "token":
+        result = new_token(state, body)
+    elif kind == "plan":
+        result = plan(state, body, upgrades, chooser)
+    else:  # pragma: no cover - the router only produces the kinds above
+        raise not_found(f"unknown command {kind}")
+    state.max_day = max(state.max_day, body["day"])
+    return result

@@ -1,0 +1,240 @@
+"""Crash-durable persistence: a checksummed append-only journal with group commit.
+
+Every accepted mutation and every first response (refusals included, so retries can be
+replayed) is one journal record. A single writer thread appends all queued records with one
+write and one `fdatasync`, so concurrent requests share the flush, and a response is only sent
+after the flush that holds everything it depends on (`wait`): a SIGKILL never loses an answer
+the service has given.
+
+Durability levels: see `Journal`.
+
+File format: records `[length u32][crc32 u32][JSON payload]`; a zero length ends the log. The
+file is preallocated in large chunks so a flush needs no filesystem metadata work. A torn
+final record (killed mid-write, never acknowledged) fails its checksum and is discarded at
+startup, which also zeroes everything after the last good record. A reset or an import
+replaces the whole file atomically (write a new file, fsync, rename, fsync the directory).
+"""
+from __future__ import annotations
+
+import json
+import os
+import struct
+import sys
+import threading
+import time
+import zlib
+from typing import Optional
+
+HEADER = struct.Struct("<II")
+CHUNK = 4 << 20            # allocation step as the log grows
+FIRST = 1 << 20            # room allocated after a reset or an import
+MAX_RECORD = 1 << 30
+_SYNC = getattr(os, "fdatasync", os.fsync)
+
+
+def dumps(value) -> bytes:
+    """Compact ASCII JSON, as a record payload."""
+    return json.dumps(value, separators=(",", ":")).encode("ascii")
+
+
+def encode(value) -> bytes:
+    """One framed record."""
+    payload = dumps(value)
+    return HEADER.pack(len(payload), zlib.crc32(payload)) + payload
+
+
+def decode(blob: bytes) -> tuple:
+    """`(records, end offset)` of the valid prefix of a journal file's bytes."""
+    records, at = [], 0
+    while at + HEADER.size <= len(blob):
+        length, crc = HEADER.unpack_from(blob, at)
+        if length == 0 or length > MAX_RECORD:
+            break
+        payload = blob[at + HEADER.size: at + HEADER.size + length]
+        if len(payload) < length or zlib.crc32(payload) != crc:
+            break
+        try:
+            records.append(json.loads(payload))
+        except ValueError:
+            break
+        at += HEADER.size + length
+    return records, at
+
+
+def _write_at(fd: int, data: bytes, offset: int) -> None:
+    """Write all of `data` at `offset` (`os.pwrite` where it exists)."""
+    if hasattr(os, "pwrite"):
+        view = memoryview(data)
+        while view:
+            written = os.pwrite(fd, view, offset)
+            view, offset = view[written:], offset + written
+    else:  # pragma: no cover - development on platforms without pwrite
+        os.lseek(fd, offset, os.SEEK_SET)
+        os.write(fd, data)
+
+
+def _extend(fd: int, size: int) -> None:
+    """Make the file at least `size` bytes of allocated zeros."""
+    try:
+        os.posix_fallocate(fd, 0, size)
+    except (AttributeError, OSError):
+        os.ftruncate(fd, size)
+
+
+class Journal:  # pylint: disable=too-many-instance-attributes
+    """The journal file. `append` and `replace` are called with the engine lock held, so the
+    file order is the order the state changed.
+
+    Every record is `write()`n to the file before its response is sent, so it lives in the
+    kernel's page cache and survives any death of the process (SIGKILL, OOM, `docker kill`)
+    or of the container. A background syncer thread flushes the file to the device as fast as
+    the device allows, coalescing everything written meanwhile (group commit). With
+    `strict=True` (`EXPOSURE_FSYNC=ack`) a response additionally waits for that flush, which
+    also covers losing power at the cost of one device flush per response batch.
+    """
+
+    def __init__(self, path: str, strict: Optional[bool] = None):
+        self.path = path
+        self.strict = (os.environ.get("EXPOSURE_FSYNC", "") == "ack") if strict is None \
+            else strict
+        self._dir = os.path.dirname(os.path.abspath(path))
+        os.makedirs(self._dir, exist_ok=True)
+        self._cond = threading.Condition()
+        self._fd_lock = threading.Lock()       # the file descriptor is swapped by `replace`
+        self._written = 0
+        self._synced = 0
+        try:
+            os.unlink(path + ".new")           # a replacement that never became the journal
+        except FileNotFoundError:
+            pass
+        self._fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o644)
+        with os.fdopen(os.dup(self._fd), "rb", closefd=True) as handle:
+            records, self._end = decode(handle.read())
+        self._loaded = self._split(records)
+        os.ftruncate(self._fd, self._end)      # drop a torn tail and any stale bytes after it
+        self._allocated = 0
+        self._room(CHUNK)
+        _SYNC(self._fd)
+        self._sync_directory()
+        threading.Thread(target=self._syncer, name="journal-sync", daemon=True).start()
+
+    @staticmethod
+    def _split(records: list) -> tuple:
+        reset, rows = None, []
+        for record in records:
+            if record.get("t") == "reset":
+                reset, rows = record["reset"], []
+            else:
+                rows.append(record["row"])
+        return reset, rows
+
+    def _sync_directory(self) -> None:
+        if not hasattr(os, "O_DIRECTORY"):
+            return
+        fd = os.open(self._dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def _room(self, extra: int) -> None:
+        """Keep at least `extra` allocated bytes after the end of the log."""
+        if self._end + extra > self._allocated:
+            self._allocated = self._end + extra + CHUNK
+            _extend(self._fd, self._allocated)
+
+    # --- reading (startup only) ------------------------------------------------------------
+
+    def load(self) -> tuple:
+        """`(reset body or None, [journal rows as dicts])` as last committed."""
+        return self._loaded
+
+    # --- writing -------------------------------------------------------------------------
+
+    def append(self, row: dict) -> int:
+        """Write a journal row; returns its ticket (see `wait`)."""
+        blob = encode({"t": "row", "row": row})
+        with self._fd_lock:
+            self._room(len(blob))
+            _write_at(self._fd, blob, self._end)
+            self._end += len(blob)
+        return self._wrote()
+
+    def replace(self, reset: Optional[dict], rows: list) -> None:
+        """Replace the whole journal (reset or import) atomically."""
+        blob = encode({"t": "reset", "reset": reset}) + b"".join(
+            encode({"t": "row", "row": row}) for row in rows)
+        staging = self.path + ".new"
+        fd = os.open(staging, os.O_RDWR | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0),
+                     0o644)
+        try:
+            _write_at(fd, blob, 0)
+            _extend(fd, len(blob) + FIRST)
+            if self.strict:
+                os.fsync(fd)
+        finally:
+            os.close(fd)
+        with self._fd_lock:
+            os.close(self._fd)
+            for attempt in range(200):         # Windows: a handle mid-flush blocks the rename
+                try:
+                    os.replace(staging, self.path)
+                    break
+                except PermissionError:
+                    if attempt == 199 or os.name != "nt":
+                        raise
+                    time.sleep(0.01)
+            self._fd = os.open(self.path, os.O_RDWR | getattr(os, "O_BINARY", 0))
+            self._end, self._allocated = len(blob), len(blob) + FIRST
+        if self.strict:
+            self._sync_directory()
+        self.wait(self._wrote())
+
+    def _wrote(self) -> int:
+        with self._cond:
+            self._written += 1
+            self._cond.notify_all()
+            return self._written
+
+    @property
+    def issued(self) -> int:
+        """The ticket of the newest write."""
+        return self._written
+
+    def wait(self, ticket: int) -> None:
+        """Block until the write with `ticket` is flushed to the device (strict mode only;
+        otherwise a written record is already safe from a process kill)."""
+        if not self.strict or self._synced >= ticket:
+            return
+        with self._cond:
+            while self._synced < ticket:
+                self._cond.wait()
+
+    def _syncer(self) -> None:
+        try:
+            while True:
+                with self._cond:
+                    while self._written == self._synced:
+                        self._cond.wait()
+                    target = self._written
+                with self._fd_lock:
+                    fd = os.dup(self._fd)      # flush without holding up appends
+                try:
+                    _SYNC(fd)
+                finally:
+                    os.close(fd)
+                with self._cond:
+                    self._synced = target
+                    self._cond.notify_all()
+        except BaseException as error:  # pylint: disable=broad-exception-caught
+            # Answers must never outrun the disk: if it fails, die and let a restart recover.
+            sys.stderr.write(f"journal sync failed: {error!r}\n")
+            sys.stderr.flush()
+            os._exit(70)
+
+
+def journal_path(environ: Optional[dict] = None) -> str:
+    """Where the journal lives: `$EXPOSURE_JOURNAL`, else `$DATA_DIR/journal.log`."""
+    environ = os.environ if environ is None else environ
+    return environ.get("EXPOSURE_JOURNAL") or os.path.join(environ.get("DATA_DIR", "data"),
+                                                          "journal.log")
