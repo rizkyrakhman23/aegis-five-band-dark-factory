@@ -51,12 +51,17 @@ MAX_LIMIT, DEFAULT_LIMIT = 500, 100
 DASHBOARD_ROWS = 50
 
 
+def _refuse(_constant):
+    raise ValueError("not JSON")
+
+
+_DECODER = json.JSONDecoder(parse_constant=_refuse)       # NaN and Infinity are not JSON
+
+
 def _json(raw: bytes):
     """Parse a request body; anything that is not JSON is `422`."""
-    def refuse(_constant):
-        raise ValueError("not JSON")
     try:
-        return json.loads(raw.decode("utf-8"), parse_constant=refuse)
+        return _DECODER.decode(raw.decode("utf-8"))
     except (ValueError, UnicodeDecodeError, RecursionError):
         raise validation("body is not valid JSON") from None
 

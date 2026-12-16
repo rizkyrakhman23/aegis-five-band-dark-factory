@@ -32,12 +32,17 @@ CHUNK = 4 << 20            # allocation step as the log grows
 FIRST = 1 << 20            # room allocated after a reset or an import
 MAX_RECORD = 1 << 30
 _SYNC = getattr(os, "fdatasync", os.fsync)
-SYNC_INTERVAL = 0.02       # seconds between device flushes when responses do not wait for them
+SYNC_INTERVAL = 0.02       # seconds the syncer sleeps between looks at the journal
+SYNC_QUIET = 0.06          # flush once no record has been written for this long ...
+SYNC_LATEST = 0.5          # ... or when the oldest unflushed record is this old
+
+
+_COMPACT = json.JSONEncoder(separators=(",", ":")).encode     # built once: not per record
 
 
 def dumps(value) -> bytes:
     """Compact ASCII JSON, as a record payload."""
-    return json.dumps(value, separators=(",", ":")).encode("ascii")
+    return _COMPACT(value).encode("ascii")
 
 
 def encode(value) -> bytes:
@@ -76,12 +81,18 @@ def _write_at(fd: int, data: bytes, offset: int) -> None:
         os.write(fd, data)
 
 
+_ZEROS = bytes(1 << 20)
+
+
 def _extend(fd: int, size: int) -> None:
-    """Make the file at least `size` bytes of allocated zeros."""
-    try:
-        os.posix_fallocate(fd, 0, size)
-    except (AttributeError, OSError):
-        os.ftruncate(fd, size)
+    """Make the file at least `size` bytes, as zeros that have really been written. (Space that
+    is only reserved is turned into data by the file system when the first record lands, and
+    that bookkeeping is what a later device flush makes the writers wait for.)"""
+    at = os.fstat(fd).st_size
+    while at < size:
+        piece = min(len(_ZEROS), size - at)
+        _write_at(fd, _ZEROS if piece == len(_ZEROS) else _ZEROS[:piece], at)
+        at += piece
 
 
 class Journal:  # pylint: disable=too-many-instance-attributes
@@ -105,6 +116,7 @@ class Journal:  # pylint: disable=too-many-instance-attributes
         self._cond = threading.Condition()     # syncer wake-ups and strict-mode waiters
         self._fd_lock = threading.Lock()       # the file: its descriptor, end and writes
         self._queue_lock = threading.Lock()    # the queue of records not yet written
+        self._sync_lock = threading.Lock()     # the syncer's descriptor (never taken by a write)
         self._pending: list = []
         self._queued = 0                       # tickets issued
         self._written = 0                      # tickets whose records are in the file
@@ -121,6 +133,7 @@ class Journal:  # pylint: disable=too-many-instance-attributes
         self._allocated = 0
         self._room(CHUNK)
         _SYNC(self._fd)
+        self._sync_fd = os.dup(self._fd)       # the syncer flushes through its own descriptor
         self._sync_directory()
         threading.Thread(target=self._syncer, name="journal-sync", daemon=True).start()
 
@@ -203,8 +216,9 @@ class Journal:  # pylint: disable=too-many-instance-attributes
                 os.fsync(fd)
         finally:
             os.close(fd)
-        with self._fd_lock:
+        with self._fd_lock, self._sync_lock:
             os.close(self._fd)
+            os.close(self._sync_fd)
             for attempt in range(200):         # Windows: a handle mid-flush blocks the rename
                 try:
                     os.replace(staging, self.path)
@@ -214,6 +228,7 @@ class Journal:  # pylint: disable=too-many-instance-attributes
                         raise
                     time.sleep(0.01)
             self._fd = os.open(self.path, os.O_RDWR | getattr(os, "O_BINARY", 0))
+            self._sync_fd = os.dup(self._fd)
             self._end, self._allocated = len(blob), len(blob) + FIRST
             with self._queue_lock:
                 self._queued += 1
@@ -243,6 +258,18 @@ class Journal:  # pylint: disable=too-many-instance-attributes
                 while self._synced < ticket:
                     self._cond.wait()
 
+    def _lull(self, seen: int) -> None:
+        """Let a burst of writes finish before flushing. A device flush stalls the writes made
+        meanwhile (the file system commits its journal around it), and nothing needs it sooner:
+        the bytes are already in the kernel, which is what survives a killed process or
+        container. So wait for a quiet moment, but never longer than `SYNC_LATEST`."""
+        deadline = time.monotonic() + SYNC_LATEST
+        while time.monotonic() < deadline:
+            time.sleep(SYNC_QUIET)
+            if self._written == seen:
+                return
+            seen = self._written
+
     def _syncer(self) -> None:
         try:
             while True:
@@ -250,12 +277,11 @@ class Journal:  # pylint: disable=too-many-instance-attributes
                     while self._written == self._synced:
                         self._cond.wait(None if self.strict else SYNC_INTERVAL)
                     target = self._written
-                with self._fd_lock:
-                    fd = os.dup(self._fd)      # flush without holding up appends
-                try:
-                    _SYNC(fd)
-                finally:
-                    os.close(fd)
+                if not self.strict:
+                    self._lull(target)
+                    target = self._written
+                with self._sync_lock:          # a write never waits for this lock or the flush
+                    _SYNC(self._sync_fd)
                 with self._cond:
                     self._synced = target
                     self._cond.notify_all()

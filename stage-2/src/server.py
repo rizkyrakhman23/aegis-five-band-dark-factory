@@ -27,6 +27,7 @@ from .api import Api, Page
 MAX_BODY = 256 * 1024 * 1024
 MAX_HEAD = 64 * 1024            # request line and headers together
 READ_SIZE = 256 * 1024
+COMPACT = json.JSONEncoder(separators=(",", ":")).encode    # built once, not per response
 ROUTED_METHODS = frozenset(("GET", "POST", "PUT", "PATCH", "DELETE"))   # as in Stage 1
 REASONS = {status.value: status.phrase for status in HTTPStatus}
 
@@ -104,7 +105,7 @@ def render(status: int, document, keep: bool, method: str) -> bytes:
     elif isinstance(document, Page):
         payload, content_type = document.body, document.content_type
     else:
-        payload = json.dumps(document, separators=(",", ":")).encode()
+        payload = COMPACT(document).encode()
     lines = [f"HTTP/1.1 {status} {REASONS.get(status, 'Unknown')}"]
     if document is not None:
         lines.append(f"Content-Type: {content_type}")

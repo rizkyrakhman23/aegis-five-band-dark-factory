@@ -28,9 +28,12 @@ class ImportRefused(Exception):
     """A document the service did not produce (or one that was damaged)."""
 
 
+_CANONICAL = json.JSONEncoder(sort_keys=True, separators=(",", ":")).encode
+
+
 def canonical(value) -> str:
     """Canonical JSON for fingerprints and checksums."""
-    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+    return _CANONICAL(value)
 
 
 def strip_plain(value):
