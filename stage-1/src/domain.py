@@ -69,6 +69,7 @@ class State:  # pylint: disable=too-many-instance-attributes
                                            list(d["windows"])) for d in reset["deployments"]}
         self.releases: dict = {}          # package -> sorted [(version tuple, version text)]
         self.released: set = set()        # {(package, version text)}
+        self.indexes: dict = {}           # package -> releases.PackageIndex (derived, cached)
         self.advisories: dict = {}
         self.by_package: dict = {}        # package -> [advisory ids] in publication order
         self.runners: dict = {}           # package -> {deployment ids that run it}
