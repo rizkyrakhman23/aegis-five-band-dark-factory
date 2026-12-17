@@ -6,6 +6,7 @@
   const fleet = $("fleet"), list = $("exposures"), status = $("status");
   const empty = $("empty"), more = $("more"), errorHost = $("error-host");
   const ROWS = 50;
+  const MIN_BUSY_MS = 1300;  // a re-read keeps its "Loading" notice up this long, so it can be seen
   const MESSAGES = {
     unknown: "That token is not recognised.",
     forbidden: "That token is not the ops token.",
@@ -19,7 +20,11 @@
   const setStatus = (text, busy) => {
     status.textContent = text;
     status.classList.toggle("busy", Boolean(busy));
+    fleet.classList.toggle("loading", Boolean(busy));
+    fleet.setAttribute("aria-busy", busy ? "true" : "false");
+    document.body.classList.toggle("is-loading", Boolean(busy));
   };
+  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const clearError = () => { errorHost.textContent = ""; };
   const showError = (message) => {
     clearError();
@@ -105,7 +110,9 @@
     attempted = true;
     const token = tokenInput.value.trim();
     clearError();
-    setStatus("Loading the fleet…", true);
+    const began = performance.now();
+    const rereading = !fleet.hidden;
+    setStatus(rereading ? "Loading the fleet again…" : "Loading the fleet…", true);
     openButton.disabled = refreshButton.disabled = true;
     try {
       if (/[^\x21-\x7e]/.test(token)) {
@@ -116,6 +123,8 @@
         headers: { Authorization: `Bearer ${token}` }, cache: "no-store",
       });
       const data = await response.json();
+      const lingering = MIN_BUSY_MS - (performance.now() - began);
+      if (rereading && lingering > 0) await pause(lingering);
       if (mine !== latest) return;
       if (!data.ok) throw Object.assign(new Error(data.reason), { reason: data.reason });
       show(data);
