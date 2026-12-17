@@ -300,7 +300,10 @@ class Planner:  # pylint: disable=too-many-instance-attributes
             deployment_id, moves = found
             for pk, (key, text) in moves.items():
                 self.commit(deployment_id, pk, key, text)
-            again = [row for row in ranked if row[1] == deployment_id] + self.slot_rows
+            # What the set can change: its deployment's rows (rule 3, free slots), and rows the slots
+            # refused for a package the set moved (they may now join its shared slot).
+            again = [row for row in ranked if row[1] == deployment_id] + [
+                row for row in self.slot_rows if row[3] in moves]
             self.walk(again)
 
     def _first_set(self, ranked: list):
@@ -422,7 +425,7 @@ class Planner:  # pylint: disable=too-many-instance-attributes
 
         def dfs(seen: set):
             nodes[0] += 1
-            if nodes[0] > SET_NODES or (not nodes[0] & 127 and self.view.search_late()):
+            if nodes[0] > SET_NODES or self.view.nodes + nodes[0] > self.view.search:
                 raise _Budget
             sig = frozenset(chosen.items())
             if sig in seen:
@@ -458,12 +461,17 @@ class Planner:  # pylint: disable=too-many-instance-attributes
                     return
 
         seen: set = set()
-        for j, _sig in starts:
-            push(target, j)
-            dfs(seen)
-            pop(target)
-            if best[0] == 1:
-                break
+        try:
+            for j, _sig in starts:
+                push(target, j)
+                dfs(seen)
+                pop(target)
+                if best[0] == 1:
+                    break
+        finally:
+            self.view.nodes += nodes[0]          # the plan's work meter (see `planview`)
+            dfs = None                           # the closure names itself: cut the cycle so
+                                                 # reference counting frees the search at once
         if best[1] is not None:
             return {pk: (index_of(pk).keys[jj], index_of(pk).texts[jj])
                     for pk, jj in best[1].items()}

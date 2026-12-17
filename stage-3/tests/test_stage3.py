@@ -338,6 +338,13 @@ class Combinatorics(Case):
     """Rule 4 against a brute-force oracle on small random fleets."""
 
     def test_no_plan_leaves_a_closable_set_while_slots_remain(self):
+        self.leaves_nothing_closable(None)           # whatever the active policy is
+
+    def test_the_bare_baseline_leaves_nothing_closable_either(self):
+        from src import policy
+        self.leaves_nothing_closable(policy.baseline)
+
+    def leaves_nothing_closable(self, pol):
         import random
         from src import domain, planning, policy
         from src.engine import Engine  # noqa: F401
@@ -373,7 +380,7 @@ class Combinatorics(Case):
             domain.scan(state, "d", {"day": 0, "packages": [
                 {"ecosystem": "plain", "package": n, "version": versions[n][0]} for n in names]})
             slots = rnd.randint(1, 5)
-            chosen = policy.choose_plan(state, 0, slots, policy.baseline)
+            chosen = policy.choose_plan(state, 0, slots, pol)
             self.assertIsNone(planning.check_upgrades(state, 0, slots, chosen), (round_number, chosen))
             if planning.slot_cost(chosen) >= slots:
                 continue

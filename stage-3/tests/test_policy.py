@@ -1,5 +1,6 @@
 """The plan policy on a fleet built straight into a State: bit-mask closers against a brute-force
 scan, and the time budget (a policy out of time still yields a lawful, full plan)."""
+import heapq
 import random
 import unittest
 
@@ -62,7 +63,7 @@ class PolicyTest(unittest.TestCase):
         for slots in (1, 7, 25, 1000):
             for budget in (100, 0):        # roomy, then already past the budget
                 view = policy.PlanView(state, 7, slots, budget=budget, hard=budget)
-                plan = policy.finish(view, policy.v5(view))
+                plan = policy.finish(view, policy.PLAN_POLICY(view))
                 self.assertIsNone(policy.check_upgrades(state, 7, slots, plan))
                 pairs = {(u["deployment_id"], ("plain", u["package"])) for u in plan}
                 if policy.slot_cost(plan) < slots:      # rule 4: nothing else closes anything
@@ -73,7 +74,7 @@ class PolicyTest(unittest.TestCase):
         state = fleet(seed=3)
         view = policy.PlanView(state, 7, 5)
         rows = policy.candidates(view)
-        ordered = [policy.heapq.heappop(rows) for _ in range(len(rows))]
+        ordered = [heapq.heappop(rows) for _ in range(len(rows))]
         self.assertEqual(ordered, sorted(ordered))
         weights = [-r[0] for r in ordered]
         for row, weight in zip(ordered, weights):

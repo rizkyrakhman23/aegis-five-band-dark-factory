@@ -57,7 +57,9 @@ python -m unittest discover -s tests -t .      # in-process checks, no sockets
 | `src/engine.py` | one lock; repeated key -> stale time -> state; journaling; export/import |
 | `src/domain.py` | state and deterministic rules (exposures, scans, yanks, freezes, tokens, plans, summary) |
 | `src/releases.py` | per-package sorted release index with bit masks of the releases that close an advisory (yanked ones masked out) |
-| `src/policy.py` | the plan policy (`PLAN_POLICY`, `baseline` = the starting policy); `finish` enforces rules 3 and 4 on whatever a policy returns |
+| `src/policy.py` | the plan policy seam (`PLAN_POLICY` = `joint`, `baseline` = the starting policy); `finish` enforces rules 3 and 4 on whatever a policy returns |
+| `src/joint.py` | the active policy: day-by-day priced greedy (exact weight saved until the next free patch day, lazy marginal gain, prophylaxis in spare slots) plus at most one rule-3-legal dependency bundle by value per slot |
+| `src/planview.py` | what a policy sees (open exposures by rank, windows, gaps) and the plan's work meter: step and node counters bound the work, so a plan never depends on a clock or hash order |
 | `src/planning.py` | the rules a plan must obey and the machinery that completes a plan to a fixed point of them: per-deployment `DepPlan` (rule 3 incl. requirements), `Planner` (single upgrades by rank, then the smallest valid set of one deployment's upgrades that closes an exposure) |
 | `src/requirements.py` | requirement ranges, `broken` (rule 3 sentence), `reach` (`via`) |
 | `src/history.py` | `as_of`: validation, cached snapshots of past days, summary and deployment as they stood |
