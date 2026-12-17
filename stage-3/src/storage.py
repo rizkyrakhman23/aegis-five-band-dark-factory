@@ -33,8 +33,12 @@ FIRST = 1 << 20            # room allocated after a reset or an import
 MAX_RECORD = 1 << 30
 _SYNC = getattr(os, "fdatasync", os.fsync)
 SYNC_INTERVAL = 0.02       # seconds the syncer sleeps between looks at the journal
-SYNC_QUIET = 0.06          # flush once no record has been written for this long ...
-SYNC_LATEST = 0.5          # ... or when the oldest unflushed record is this old
+# A flush to the device costs 0.1-0.9 s on a virtual disk, and a write that lands on the page the
+# flush is writing waits for it (measured: one request in several hundred stalled 0.2-1.1 s).
+# Records are in the kernel's page cache the moment they are written, which is all a killed
+# process or container needs, so the flush only guards against losing power and can be rare:
+SYNC_QUIET = 0.25          # flush once no record has been written for this long ...
+SYNC_LATEST = 5.0          # ... or when the oldest unflushed record is this old
 
 
 _COMPACT = json.JSONEncoder(separators=(",", ":")).encode     # built once: not per record
@@ -101,8 +105,9 @@ class Journal:  # pylint: disable=too-many-instance-attributes
 
     Every record is `write()`n to the file before its response is sent, so it lives in the
     kernel's page cache and survives any death of the process (SIGKILL, OOM, `docker kill`)
-    or of the container. A background syncer thread flushes the file to the device as fast as
-    the device allows, coalescing everything written meanwhile (group commit). With
+    or of the container. A background syncer thread flushes the file to the device in the
+    next quiet moment (or within `SYNC_LATEST`), coalescing everything written meanwhile (group
+    commit); flushing is kept rare because a flush stalls the writes made during it. With
     `strict=True` (`EXPOSURE_FSYNC=ack`) a response additionally waits for that flush, which
     also covers losing power at the cost of one device flush per response batch.
     """

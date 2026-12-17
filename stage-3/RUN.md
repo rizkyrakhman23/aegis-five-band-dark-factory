@@ -63,7 +63,7 @@ python -m unittest discover -s tests -t .      # in-process checks, no sockets
 | `src/planning.py` | the rules a plan must obey and the machinery that completes a plan to a fixed point of them: per-deployment `DepPlan` (rule 3 incl. requirements), `Planner` (single upgrades by rank, then the smallest valid set of one deployment's upgrades that closes an exposure) |
 | `src/requirements.py` | requirement ranges, `broken` (rule 3 sentence), `reach` (`via`) |
 | `src/history.py` | `as_of`: validation, cached snapshots of past days, summary and deployment as they stood |
-| `src/storage.py` | checksummed append-only journal file: `append` only queues, a response's `wait` writes everything queued with one `write` (group commit), a background thread `fdatasync`s every 20 ms |
+| `src/storage.py` | checksummed append-only journal file: `append` only queues, a response's `wait` writes everything queued with one `write` (group commit), a background thread `fdatasync`s in the next quiet moment (0.25 s without a write) or at the latest every 5 s, so the flush never competes with a request |
 | `src/ui/` | dashboard HTML/CSS/JS, inlined into one document at first request (nothing loaded from any other host) |
 
 ## Dashboard
