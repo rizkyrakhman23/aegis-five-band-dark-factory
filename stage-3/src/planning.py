@@ -92,7 +92,8 @@ def check_upgrades(state, day: int, slots: int, upgrades: list) -> Optional[str]
 class DepPlan:
     """One deployment's upgrades in the plan being built, and what rule 3 lets join them."""
 
-    __slots__ = ("state", "deployment_id", "base", "keys", "plan", "texts", "rev", "memo")
+    __slots__ = ("state", "deployment_id", "base", "keys", "plan", "texts", "rev", "memo", "base_sig",
+                 "twin")
 
     def __init__(self, state, deployment):
         self.state, self.deployment_id = state, deployment.deployment_id
@@ -102,6 +103,10 @@ class DepPlan:
         self.texts: dict = {}                # package -> version text as released
         self.rev = reverse(state.needs, self.base)
         self.memo: dict = {}                 # (package, key) -> rule 3 verdict, until the next add
+        self.base_sig = frozenset(self.base.items())
+        # What a set search depends on besides the plan's shared slots: deployments with the same
+        # twin (same packages and versions, same upgrades so far) get the same answer.
+        self.twin = (self.base_sig, frozenset())
 
     def can_move(self, pk: tuple, key: tuple) -> bool:
         """Whether adding the upgrade of `pk` to `key` to the plan keeps every requirement of
@@ -135,6 +140,7 @@ class DepPlan:
             rev.setdefault(required, {})[pk] = (low, high)
         self.plan[pk], self.texts[pk], self.keys[pk] = key, text, key
         self.memo.clear()
+        self.twin = (self.base_sig, frozenset(self.plan.items()))
 
 
 class _Budget(Exception):
@@ -156,6 +162,9 @@ class Planner:  # pylint: disable=too-many-instance-attributes
         self.failed: dict = {}               # set searches that found nothing, by plan state
         self.dead: set = set()               # (frame, class of a start) that no set grows from
         self.gave_up = False
+        self.indexes: dict = {}              # package -> its release index (for the set search)
+        self.classes: dict = {}              # (package, position) -> what tells a version apart
+        self.touch: dict = {}                # (package, position, closers) -> `touched`
 
     # --- the plan ---------------------------------------------------------------------------
 
@@ -219,12 +228,15 @@ class Planner:  # pylint: disable=too-many-instance-attributes
         closes it, rule 3 allows and the slots afford. `ADDED`, else why not."""
         _weight, deployment_id, _advisory, pk, at, newer = row
         dep, index = self.dep(deployment_id), self.state.indexes[pk]
-        out_of_slots = False
+        memo, out_of_slots = dep.memo, False
         while newer:
             low = newer & -newer
             j = at + low.bit_length()
             key = index.keys[j]
-            if dep.can_move(pk, key):
+            verdict = memo.get((pk, key))
+            if verdict is None:
+                verdict = dep.can_move(pk, key)
+            if verdict:
                 if self.spent + self.price(pk, key) <= self.slots:
                     self.commit(deployment_id, pk, key, index.texts[j])
                     return ADDED
@@ -232,19 +244,24 @@ class Planner:  # pylint: disable=too-many-instance-attributes
             newer ^= low
         return SLOTS if out_of_slots else RULE3
 
-    def touched(self, row) -> set:
+    def touched(self, row) -> frozenset:
         """The packages of the row's deployment whose upgrade could change what rule 3 says
         about the versions that close the row's exposure: the packages those versions require,
-        and every package some release of which requires the row's package."""
-        _weight, deployment_id, _advisory, pk, at, newer = row
-        index, needs = self.state.indexes[pk], self.state.needs
-        found = set(self.state.listers.get(pk, ()))
-        while newer:
-            low = newer & -newer
-            newer ^= low
-            for required, _lo, _hi in needs.get((pk, index.keys[at + low.bit_length()]), ()):
-                found.add(required)
-        return found
+        and every package some release of which requires the row's package. (The same for every
+        deployment that runs the package at the same version, so it is worked out once.)"""
+        _weight, _deployment_id, _advisory, pk, at, newer = row
+        known = self.touch.get((pk, at, newer))
+        if known is None:
+            index, needs = self.state.indexes[pk], self.state.needs
+            found = set(self.state.listers.get(pk, ()))
+            mask = newer
+            while mask:
+                low = mask & -mask
+                mask ^= low
+                for required, _lo, _hi in needs.get((pk, index.keys[at + low.bit_length()]), ()):
+                    found.add(required)
+            known = self.touch[(pk, at, newer)] = frozenset(found)
+        return known
 
     def walk(self, rows: list) -> None:
         """Walk `rows` (open exposures by rank) adding single upgrades, and walk again from the
@@ -261,6 +278,9 @@ class Planner:  # pylint: disable=too-many-instance-attributes
             deployment_id, pk = row[1], row[3]
             if (deployment_id, pk) in self.used:
                 continue
+            if pk[0] == "plain" and self.spent >= self.slots:
+                continue                     # a plain upgrade always takes a slot: none is left
+            self.view.tick()
             outcome = self.single(row)
             if outcome == ADDED:
                 waiting = blocked.get(deployment_id)
@@ -314,7 +334,7 @@ class Planner:  # pylint: disable=too-many-instance-attributes
             if (deployment_id, pk) in self.used:
                 continue
             dep = self.dep(deployment_id)
-            token = (deployment_id, pk, len(dep.plan), self.spent, row[5] >> (row[4] + 1))
+            token = (dep.twin, pk, len(self.groups), row[5] >> (row[4] + 1))
             if token in self.failed:
                 continue
             try:
@@ -330,6 +350,29 @@ class Planner:  # pylint: disable=too-many-instance-attributes
             return deployment_id, moves
         return None
 
+    def index_of(self, pk: tuple):
+        """The release index of `pk` (kept for the plan)."""
+        found = self.indexes.get(pk)
+        if found is None:
+            found = self.indexes[pk] = package_index(self.state, pk)
+        return found
+
+    def signature(self, pk: tuple, j: int):
+        """What tells version `j` of `pk` apart from the others for a set search: the
+        requirements of the release, whether the plan already shares a slot at it, and which of
+        the known ranges it is in."""
+        base = self.classes.get((pk, j))
+        if base is None:
+            state = self.state
+            key = self.index_of(pk).keys[j]
+            ranges = state.listed.get(pk, ())
+            known = state.telling.get((pk, key))     # (package, key) -> (ranges known, holds)
+            if known is None or known[0] != len(ranges):
+                known = state.telling[(pk, key)] = (
+                    len(ranges), tuple([holds_in(key, low, high) for low, high in ranges]))
+            base = self.classes[(pk, j)] = (state.needs.get((pk, key)), known[1], (pk, key))
+        return base[0], base[2] in self.groups, base[1]
+
     def search(self, dep: DepPlan, target: tuple, at: int, newer: int):
         """Upgrades `{package: (key, text)}` of `dep` moving `target` to a closing version
         (`newer` is the mask of the closing releases after position `at`) so that rule 3
@@ -342,30 +385,13 @@ class Planner:  # pylint: disable=too-many-instance-attributes
         first set found has the fewest upgrades. Versions that no requirement tells apart are
         tried once."""
         state, needs, groups = self.state, self.state.needs, self.groups
-        indexes: dict = {}                   # package -> its release index
-        classes: dict = {}                   # (package, position) -> what tells it apart
-        telling = state.telling              # (package, key) -> (ranges known, holds vector)
+        index_of, signature = self.index_of, self.signature
 
-        def index_of(pk: tuple):
-            found = indexes.get(pk)
-            if found is None:
-                found = indexes[pk] = package_index(state, pk)
-            return found
-
-        def signature(pk: tuple, j: int):
-            sig = classes.get((pk, j))
-            if sig is None:
-                key = index_of(pk).keys[j]
-                ranges = state.listed.get(pk, ())
-                known = telling.get((pk, key))
-                if known is None or known[0] != len(ranges):
-                    known = telling[(pk, key)] = (
-                        len(ranges), tuple([holds_in(key, low, high) for low, high in ranges]))
-                sig = classes[(pk, j)] = (needs.get((pk, key)), (pk, key) in groups, known[1])
-            return sig
-
-        # A start that led nowhere under this plan and these slots leads nowhere again.
-        frame = (dep.deployment_id, target, len(dep.plan), self.spent)
+        # A start that led nowhere under this deployment's plan and these shared slots leads
+        # nowhere again, however many slots the plan spends meanwhile: a search only ever gets
+        # fewer slots to work with, and a shared slot (`groups`) is the one thing that can make
+        # a set cheaper.
+        frame = (dep.twin, target, len(self.groups))
         starts, mask, seen_class = [], newer, set()
         while mask:
             low = mask & -mask

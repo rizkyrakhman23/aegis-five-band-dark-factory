@@ -40,6 +40,21 @@ def _weight(criticality: int, severity: int, exploited_day, day: int, fix_by: in
     return value
 
 
+def _loss(criticality: int, severity: int, exploited_day, days: range, fix_by: int) -> int:
+    """`sum(_weight(..., d, fix_by) for d in days)` without the loop: the weight only changes on
+    the day the advisory is exploited and the day after `fix_by`."""
+    first, end = days.start, days.stop
+    count = end - first
+    if count <= 0:
+        return 0
+    exploited = 0 if exploited_day is None else max(0, end - max(first, exploited_day))
+    overdue = max(0, end - max(first, fix_by + 1))
+    both = 0 if exploited_day is None else max(0, end - max(first, exploited_day, fix_by + 1))
+    plain = count - exploited - overdue + both
+    return criticality * severity * (plain + (exploited - both) * EXPLOITED
+                                     + (overdue - both) * OVERDUE + both * EXPLOITED * OVERDUE)
+
+
 def _bits(mask: int) -> list:
     """The positions of the set bits of `mask`, ascending."""
     found = []
@@ -104,8 +119,7 @@ def _gain(group: _Group, package: _Package, j: int, day: int) -> float:
     for advisory_id, inside, severity, exploited_day in package.risks:
         if inside >> j & 1 and advisory_id not in group.exposed:
             fix_by = day + fix_days(severity)
-            gain -= sum(_weight(group.criticality, severity, exploited_day, d, fix_by)
-                        for d in group.horizon)
+            gain -= _loss(group.criticality, severity, exploited_day, group.horizon, fix_by)
     return gain if gain > 0.0 else 0.0
 
 
@@ -172,7 +186,7 @@ def priced_greedy(view: PlanView) -> list:  # pylint: disable=too-many-locals,to
         if view.late():
             return []
         deployment_id, criticality = deployment.deployment_id, deployment.criticality
-        horizon = list(range(day, day + view.gap(deployment)))
+        horizon = range(day, day + view.gap(deployment))
         mine: dict = {}
         for exposure in state.by_deployment[deployment_id].values():
             pk = exposure.pk
@@ -189,8 +203,8 @@ def priced_greedy(view: PlanView) -> list:  # pylint: disable=too-many-locals,to
             group.exposed.add(exposure.advisory_id)
             if not closers:
                 continue
-            saved = sum(_weight(criticality, advisory.severity, advisory.exploited_day, d,
-                                exposure.fix_by) for d in horizon)
+            saved = _loss(criticality, advisory.severity, advisory.exploited_day, horizon,
+                          exposure.fix_by)
             group.items.append((saved, closers))
         for group in mine.values():
             if group.items:
@@ -275,7 +289,7 @@ def _bundle_saved(view: PlanView, deployment_id: str, moves: dict) -> int:
     avoid, by closing the deployment's open exposures on the packages they move."""
     state, day = view.state, view.day
     deployment = state.deployments[deployment_id]
-    horizon = list(range(day, day + view.gap(deployment)))
+    horizon = range(day, day + view.gap(deployment))
     total = 0
     for exposure in state.by_deployment.get(deployment_id, {}).values():
         move = moves.get(exposure.pk)
@@ -286,8 +300,8 @@ def _bundle_saved(view: PlanView, deployment_id: str, moves: dict) -> int:
         advisory = state.advisories[exposure.advisory_id]
         if position is None or not index.outside(advisory) >> position & 1:
             continue
-        total += sum(_weight(deployment.criticality, advisory.severity, advisory.exploited_day,
-                             d, exposure.fix_by) for d in horizon)
+        total += _loss(deployment.criticality, advisory.severity, advisory.exploited_day, horizon,
+                       exposure.fix_by)
     return total
 
 
@@ -311,7 +325,7 @@ def joint(view: PlanView) -> list:  # pylint: disable=too-many-locals
         if (deployment_id, pk) in planner.used:
             continue
         dep = planner.dep(deployment_id)
-        token = (deployment_id, pk, len(dep.plan), planner.spent, newer >> (at + 1))
+        token = (dep.twin, pk, len(planner.groups), newer >> (at + 1))
         if token in planner.failed:
             continue
         try:

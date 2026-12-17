@@ -1,7 +1,9 @@
 """The V3 policy (`src/joint.py`): lawful proposals, determinism, and work budgets instead of clocks."""
 import unittest
 
-from src import policy
+import random
+
+from src import joint, policy
 from tests.test_policy import fleet
 
 
@@ -16,6 +18,17 @@ def signature(plan):
 
 
 class JointTest(unittest.TestCase):
+    def test_closed_form_loss_equals_the_day_by_day_sum(self):
+        rnd = random.Random(11)
+        for _ in range(3000):
+            first, count = rnd.randint(0, 60), rnd.randint(0, 70)
+            days = range(first, first + count)
+            exploited = rnd.choice([None, rnd.randint(0, 140)])
+            fix_by = rnd.randint(0, 140)
+            crit, sev = rnd.randint(1, 5), rnd.randint(1, 100)
+            brute = sum(joint._weight(crit, sev, exploited, d, fix_by) for d in days)
+            self.assertEqual(joint._loss(crit, sev, exploited, days, fix_by), brute)
+
     def test_the_active_policy_is_the_joint_one(self):
         self.assertEqual(policy.PLAN_POLICY.__name__, "joint")
 
