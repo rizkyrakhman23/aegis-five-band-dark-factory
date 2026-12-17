@@ -32,4 +32,5 @@ Execute each stage in three deterministic phases to eliminate chaos and host CPU
 
 ## BAND Room Messaging Rules (Mandatory)
 - **NEVER use `band send` in bash/PowerShell.** Always communicate by outputting your visible message directly as your final assistant text response addressing seats by full handle (`@rizkyrakhman/dev`, `@rizkyrakhman/optimizer`, `@rizkyrakhman/auditor`, `@rizkyrakhman/release`).
+- **Always write `@handle` mentions as plain text (NEVER wrap `@rizkyrakhman/...` inside backticks or code blocks)** so BAND routes every mention reliably.
 - Do NOT waste turns calling `jam_tasks_ProgressReport` or `jam_tasks_ProgressRead`.

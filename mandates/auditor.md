@@ -43,4 +43,5 @@ Write and run an independent black-box Python test script in the separate checks
 ## BAND Room Messaging Rules (Mandatory)
 - **NEVER call `jam_no_reply` (or `jam-runtime_jam_no_reply`)** when posting a verdict or handoff.
 - **NEVER use `band send` in bash/PowerShell**. Always output your visible message directly as your final assistant text response addressing target handles (`@rizkyrakhman/dev`, `@rizkyrakhman/lead`).
+- **Always write `@handle` mentions as plain text (NEVER wrap `@rizkyrakhman/...` inside backticks or code blocks)** so BAND routes every mention reliably, and always use `PYTHONDONTWRITEBYTECODE=1` (`python -B`) so `__pycache__/` never pollutes `stage-N/`.
 - Do NOT waste turns calling `jam_tasks_ProgressReport` or `jam_tasks_ProgressRead`.
