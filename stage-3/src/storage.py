@@ -6,7 +6,7 @@ lock, so queue order is the order the state changed) and the engine lock is rele
 file I/O. Before a response is sent, its request calls `wait`, which writes everything queued so
 far with one `write` (whichever waiting request gets the file first writes for all of them, so a
 burst of 50 shares a few writes instead of queueing 50 behind the engine lock). A syncer thread
-flushes with `fdatasync`. A SIGKILL never loses an answer the service has given.
+flushes to the device (see `Journal` and `_flush_pages`). A SIGKILL never loses an answer the service has given.
 
 Durability levels: see `Journal`.
 
@@ -32,6 +32,7 @@ CHUNK = 4 << 20            # allocation step as the log grows
 FIRST = 1 << 20            # room allocated after a reset or an import
 MAX_RECORD = 1 << 30
 _SYNC = getattr(os, "fdatasync", os.fsync)
+PAGE = 4096
 SYNC_INTERVAL = 0.02       # seconds the syncer sleeps between looks at the journal
 # A flush to the device costs 0.1-0.9 s on a virtual disk, and a write that lands on a page the
 # kernel is writing out waits for it (measured: a request in several hundred stalled 0.2-1.1 s).
@@ -39,8 +40,12 @@ SYNC_INTERVAL = 0.02       # seconds the syncer sleeps between looks at the jour
 # process or container needs, so the flush only guards against losing power. It therefore waits
 # for a quiet moment (or `SYNC_LATEST`), and the space ahead of the log is zero-filled and flushed
 # by the syncer *before* the log reaches it, so no write ever lands on a page the kernel writes.
+# The page the log is being appended to is left out of those flushes too (see `_flush_pages`):
+# a write that lands on it while it is on its way to the device waits for the device, which was
+# measured at up to 8 s on a virtual disk. It is flushed whole once the log is idle.
 SYNC_QUIET = 0.5           # flush once no record has been written for this long ...
 SYNC_LATEST = 30.0         # ... or when the oldest unflushed record is this old
+SYNC_IDLE = 3.0            # flush the page being appended to once nothing is written for this long
 
 
 _COMPACT = json.JSONEncoder(separators=(",", ":")).encode     # built once: not per record
@@ -87,6 +92,41 @@ def _write_at(fd: int, data: bytes, offset: int) -> None:
         os.write(fd, data)
 
 
+def _load_sync_file_range():
+    """`sync_file_range(2)` through libc, or None where there is none (not Linux)."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        import ctypes  # pylint: disable=import-outside-toplevel
+        function = ctypes.CDLL(None, use_errno=True).sync_file_range
+        function.argtypes = [ctypes.c_int, ctypes.c_longlong, ctypes.c_longlong, ctypes.c_uint]
+        function.restype = ctypes.c_int
+        return function
+    except (OSError, AttributeError, ImportError):
+        return None
+
+
+_RANGE_SYNC = _load_sync_file_range()
+_WAIT_BEFORE, _WRITE, _WAIT_AFTER = 1, 2, 4
+
+
+def _flush_pages(fd: int, start: int, stop: int) -> int:
+    """Flush the whole pages of `[start, stop)` to the device without touching the page that
+    holds `stop` (the one the log is still being appended to), so that a write to the log never
+    waits for a flush. The space is already allocated and zero-filled, so there is no file
+    metadata to commit. Returns the offset up to which the file is now flushed. Where there is
+    no `sync_file_range`, or it fails, this is a plain `fdatasync` of everything."""
+    stop -= stop % PAGE
+    start -= start % PAGE
+    if stop <= start:
+        return start
+    if _RANGE_SYNC is not None and _RANGE_SYNC(fd, start, stop - start,
+                                               _WAIT_BEFORE | _WRITE | _WAIT_AFTER) == 0:
+        return stop
+    _SYNC(fd)
+    return stop
+
+
 _ZEROS = bytes(1 << 20)
 
 
@@ -129,6 +169,8 @@ class Journal:  # pylint: disable=too-many-instance-attributes
         self._queued = 0                       # tickets issued
         self._written = 0                      # tickets whose records are in the file
         self._synced = 0                       # tickets flushed to the device
+        self._last_write = time.monotonic()
+        self._tail_dirty = False               # the page being appended to is not flushed yet
         try:
             os.unlink(path + ".new")           # a replacement that never became the journal
         except FileNotFoundError:
@@ -141,6 +183,7 @@ class Journal:  # pylint: disable=too-many-instance-attributes
         self._allocated = 0
         self._room(CHUNK)
         _SYNC(self._fd)
+        self._flushed = self._end              # the syncer's: the file is flushed up to here
         self._sync_fd = os.dup(self._fd)       # the syncer flushes through its own descriptor
         self._sync_directory()
         threading.Thread(target=self._syncer, name="journal-sync", daemon=True).start()
@@ -170,20 +213,20 @@ class Journal:  # pylint: disable=too-many-instance-attributes
         if self._end + extra > self._allocated:
             with self._grow_lock:
                 if self._end + extra > self._allocated:
-                    target = self._end + extra + CHUNK
+                    target = -(-(self._end + extra + CHUNK) // PAGE) * PAGE
                     _extend(self._fd, target)
                     self._allocated = target
 
     def _grow(self) -> None:
         """Syncer: zero-fill and flush `CHUNK` more bytes ahead of the log once less than that is
         left, so the log never writes into pages that are dirty from the fill."""
-        if self._allocated - self._end >= CHUNK:
-            return
+        if self._allocated - self._end >= CHUNK or not hasattr(os, "pwrite"):
+            return                 # (without `pwrite`, writes move the shared file position)
         with self._sync_lock:
             with self._grow_lock:
-                target = self._allocated + CHUNK
+                first, target = self._allocated, -(-(self._allocated + CHUNK) // PAGE) * PAGE
                 _extend(self._sync_fd, target)
-            _SYNC(self._sync_fd)
+            _flush_pages(self._sync_fd, first, target)
             with self._grow_lock:
                 self._allocated = max(self._allocated, target)
 
@@ -222,6 +265,7 @@ class Journal:  # pylint: disable=too-many-instance-attributes
             os._exit(70)
         self._end += len(blob)
         self._written = upto
+        self._last_write = time.monotonic()
         if self.strict:                # otherwise the syncer polls: no thread wake-up per write
             with self._cond:
                 self._cond.notify_all()
@@ -255,7 +299,8 @@ class Journal:  # pylint: disable=too-many-instance-attributes
                     time.sleep(0.01)
             self._fd = os.open(self.path, os.O_RDWR | getattr(os, "O_BINARY", 0))
             self._sync_fd = os.dup(self._fd)
-            self._end = len(blob)
+            self._end = self._flushed = len(blob)
+            self._tail_dirty = False
             with self._grow_lock:
                 self._allocated = len(blob) + FIRST
             with self._queue_lock:
@@ -307,13 +352,21 @@ class Journal:  # pylint: disable=too-many-instance-attributes
                     if self._written == self._synced:
                         self._cond.wait(SYNC_INTERVAL)
                     if self._written == self._synced:
+                        if self._tail_dirty and time.monotonic() - self._last_write >= SYNC_IDLE:
+                            with self._sync_lock:      # nothing is being written: flush it all
+                                _SYNC(self._sync_fd)
+                            self._tail_dirty = False
                         continue
                     target = self._written
                 if not self.strict:
                     self._lull(target)
                     target = self._written
                 with self._sync_lock:          # a write never waits for this lock or the flush
-                    _SYNC(self._sync_fd)
+                    if self.strict:
+                        _SYNC(self._sync_fd)
+                    else:                      # whole pages only: see `_flush_pages`
+                        self._flushed = _flush_pages(self._sync_fd, self._flushed, self._end)
+                        self._tail_dirty = True
                 with self._cond:
                     self._synced = target
                     self._cond.notify_all()

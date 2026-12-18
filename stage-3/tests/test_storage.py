@@ -43,12 +43,25 @@ class JournalTests(unittest.TestCase):
             journal.append(row)
             journal.wait(journal.issued)
             time.sleep(0.03)                      # the syncer looks every SYNC_INTERVAL
+        if not hasattr(os, "pwrite"):
+            self.skipTest("the log grows only inline where there is no pwrite")
         deadline = time.monotonic() + 5
         while journal._allocated - journal._end < storage.CHUNK and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertGreaterEqual(journal._allocated - journal._end, storage.CHUNK)
         self.assertEqual(os.path.getsize(self.path), journal._allocated)
         self.assertEqual(Journal(self.path).load()[1], rows)       # nothing lost or overwritten
+
+    def test_flush_pages_leaves_the_page_being_appended_to(self):
+        from src import storage
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT)
+        try:
+            os.write(fd, b"x" * 10000)
+            self.assertEqual(storage._flush_pages(fd, 0, 10000), 8192)      # whole pages only
+            self.assertEqual(storage._flush_pages(fd, 8192, 10000), 8192)   # nothing new: no-op
+            self.assertEqual(storage._flush_pages(fd, 8192, 12288), 12288)
+        finally:
+            os.close(fd)
 
     def test_torn_tail_is_dropped_and_not_resurrected(self):
         journal = Journal(self.path)
