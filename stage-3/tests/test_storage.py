@@ -31,6 +31,25 @@ class JournalTests(unittest.TestCase):
             again.replace({"r": 2}, [self.row(9)])
             self.assertEqual(Journal(self.path).load(), ({"r": 2}, [self.row(9)], 0))
 
+    def test_the_syncer_keeps_flushed_space_ahead_of_the_log(self):
+        import time
+        from src import storage
+        journal = Journal(self.path)
+        big = dict(self.row(0), response={"pad": "x" * 200_000})
+        rows = []
+        for n in range(1, 41):                     # ~8 MB: more than the first allocation
+            row = dict(big, seq=n)
+            rows.append(row)
+            journal.append(row)
+            journal.wait(journal.issued)
+            time.sleep(0.03)                      # the syncer looks every SYNC_INTERVAL
+        deadline = time.monotonic() + 5
+        while journal._allocated - journal._end < storage.CHUNK and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertGreaterEqual(journal._allocated - journal._end, storage.CHUNK)
+        self.assertEqual(os.path.getsize(self.path), journal._allocated)
+        self.assertEqual(Journal(self.path).load()[1], rows)       # nothing lost or overwritten
+
     def test_torn_tail_is_dropped_and_not_resurrected(self):
         journal = Journal(self.path)
         journal.replace({"r": 1}, [])

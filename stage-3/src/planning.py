@@ -21,7 +21,7 @@ import heapq
 from typing import Optional
 
 from .releases import package_index
-from .requirements import broken, holds_in, reverse
+from .requirements import broken, broken_among, holds_in, reverse
 from .versions import ECOSYSTEMS, parse_version, vkey
 
 SET_SIZE = 7             # most upgrades of one deployment a set may hold
@@ -93,7 +93,7 @@ class DepPlan:
     """One deployment's upgrades in the plan being built, and what rule 3 lets join them."""
 
     __slots__ = ("state", "deployment_id", "base", "keys", "plan", "texts", "rev", "memo", "base_sig",
-                 "twin")
+                 "twin", "order")
 
     def __init__(self, state, deployment):
         self.state, self.deployment_id = state, deployment.deployment_id
@@ -102,6 +102,7 @@ class DepPlan:
         self.plan: dict = {}                 # package -> version key
         self.texts: dict = {}                # package -> version text as released
         self.rev = reverse(state.needs, self.base)
+        self.order = {pk: at for at, pk in enumerate(self.base)}   # the order `broken` looks in
         self.memo: dict = {}                 # (package, key) -> rule 3 verdict, until the next add
         self.base_sig = frozenset(self.base.items())
         # What a set search depends on besides the plan's shared slots: deployments with the same
@@ -212,8 +213,8 @@ class Planner:  # pylint: disable=too-many-instance-attributes
             elif (pk, key) not in self.groups and (pk, key) not in groups:
                 groups.add((pk, key))
                 extra += 1
-        if self.spent + extra <= self.slots and broken(
-                state.needs, keys, set(dep.plan) | set(moves)) is None:
+        if self.spent + extra <= self.slots and broken_among(
+                state.needs, keys, set(dep.plan) | set(moves), moves, dep.order, dep.rev) is None:
             for pk, key in moves.items():
                 self.commit(deployment_id, pk, key, state.released[(pk, key)])
             return
@@ -406,6 +407,7 @@ class Planner:  # pylint: disable=too-many-instance-attributes
             return None
         nodes = [0]
         base, planned = dep.base, dep.plan
+        order, holders = dep.order, dep.rev
         keys = dict(dep.keys)                # the deployment after the plan and the search's moves
         moved = set(planned)
         chosen: dict = {}
@@ -459,7 +461,7 @@ class Planner:  # pylint: disable=too-many-instance-attributes
             seen.add(sig)
             if self.spent + cost[0] > self.slots:
                 return
-            fault = broken(needs, keys, moved)
+            fault = broken_among(needs, keys, moved, chosen, order, holders)
             if fault is None:
                 if len(chosen) < best[0]:
                     best[0], best[1] = len(chosen), dict(chosen)

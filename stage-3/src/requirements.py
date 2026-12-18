@@ -43,6 +43,34 @@ def broken(needs: dict, running: dict, moved) -> Optional[tuple]:
     return None
 
 
+def broken_among(needs: dict, running: dict, moved, fresh, order: dict, holders: dict) -> Optional[tuple]:
+    """`broken`, looking only where the upgrades in `fresh` can have broken something.
+
+    `moved` holds every upgraded package, `fresh` those added to an upgrade set that was already
+    valid (so nothing else can newly fail). `order` is the position of each package in `running`
+    and `holders` is `reverse` of the deployment with the upgrades before `fresh` carried out (a
+    holder's requirements are then in `holders`, whichever version it runs, unless it is in
+    `fresh`, which is looked at anyway). The candidates
+    are tested in `running` order, so the answer is the one `broken` gives."""
+    found = set(fresh)
+    for package in fresh:
+        found.update(holders.get(package, ()))
+    for package in sorted(found, key=lambda name: (order.get(name, 1 << 30), name)):
+        key = running.get(package)
+        if key is None:
+            continue
+        wanted = needs.get((package, key))
+        if not wanted:
+            continue
+        holder_moved = package in moved
+        for required, low, high in wanted:
+            if holder_moved or required in moved:
+                have = running.get(required)
+                if have is None or not holds_in(have, low, high):
+                    return package, required, low, high
+    return None
+
+
 def reverse(needs: dict, running: dict) -> dict:
     """`{required package: {holder: (introduced, fixed)}}` for the packages `running`
     (package -> version key) lists as requirements of one another."""

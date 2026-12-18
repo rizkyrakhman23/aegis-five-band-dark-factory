@@ -63,7 +63,7 @@ python -m unittest discover -s tests -t .      # in-process checks, no sockets
 | `src/planning.py` | the rules a plan must obey and the machinery that completes a plan to a fixed point of them: per-deployment `DepPlan` (rule 3 incl. requirements), `Planner` (single upgrades by rank, then the smallest valid set of one deployment's upgrades that closes an exposure) |
 | `src/requirements.py` | requirement ranges, `broken` (rule 3 sentence), `reach` (`via`) |
 | `src/history.py` | `as_of`: validation, cached snapshots of past days, summary and deployment as they stood |
-| `src/storage.py` | checksummed append-only journal file: `append` only queues, a response's `wait` writes everything queued with one `write` (group commit), a background thread `fdatasync`s in the next quiet moment (0.25 s without a write) or at the latest every 5 s, so the flush never competes with a request |
+| `src/storage.py` | checksummed append-only journal file: `append` only queues, a response's `wait` writes everything queued with one `write` (group commit), a background thread `fdatasync`s in the next quiet moment (0.5 s without a write) or at the latest every 30 s, and zero-fills and flushes the next 4 MiB of file space ahead of the log, so neither a flush nor a page the kernel is writing out ever competes with a request |
 | `src/ui/` | dashboard HTML/CSS/JS, inlined into one document at first request (nothing loaded from any other host) |
 
 ## Dashboard
@@ -81,7 +81,7 @@ reads again as well.
 Each accepted mutation, and each first response including refusals, is one journal record
 (`[len][crc32][json]`). The record is `write()`n before the response is sent, so it is in the
 kernel page cache and survives SIGKILL / `docker kill` / OOM of the process. A background thread
-`fdatasync`s the file every 20 ms. Set `EXPOSURE_FSYNC=ack` to make every
+`fdatasync`s the file in the next quiet moment (at the latest every 30 s). Set `EXPOSURE_FSYNC=ack` to make every
 response wait for that flush as well (also safe against power loss).
 A torn tail record fails its checksum and is dropped at startup. Startup replays the journal,
 rebuilding state; the idempotency table keeps each response exactly as it was sent.

@@ -33,12 +33,14 @@ FIRST = 1 << 20            # room allocated after a reset or an import
 MAX_RECORD = 1 << 30
 _SYNC = getattr(os, "fdatasync", os.fsync)
 SYNC_INTERVAL = 0.02       # seconds the syncer sleeps between looks at the journal
-# A flush to the device costs 0.1-0.9 s on a virtual disk, and a write that lands on the page the
-# flush is writing waits for it (measured: one request in several hundred stalled 0.2-1.1 s).
+# A flush to the device costs 0.1-0.9 s on a virtual disk, and a write that lands on a page the
+# kernel is writing out waits for it (measured: a request in several hundred stalled 0.2-1.1 s).
 # Records are in the kernel's page cache the moment they are written, which is all a killed
-# process or container needs, so the flush only guards against losing power and can be rare:
-SYNC_QUIET = 0.25          # flush once no record has been written for this long ...
-SYNC_LATEST = 5.0          # ... or when the oldest unflushed record is this old
+# process or container needs, so the flush only guards against losing power. It therefore waits
+# for a quiet moment (or `SYNC_LATEST`), and the space ahead of the log is zero-filled and flushed
+# by the syncer *before* the log reaches it, so no write ever lands on a page the kernel writes.
+SYNC_QUIET = 0.5           # flush once no record has been written for this long ...
+SYNC_LATEST = 30.0         # ... or when the oldest unflushed record is this old
 
 
 _COMPACT = json.JSONEncoder(separators=(",", ":")).encode     # built once: not per record
@@ -122,6 +124,7 @@ class Journal:  # pylint: disable=too-many-instance-attributes
         self._fd_lock = threading.Lock()       # the file: its descriptor, end and writes
         self._queue_lock = threading.Lock()    # the queue of records not yet written
         self._sync_lock = threading.Lock()     # the syncer's descriptor (never taken by a write)
+        self._grow_lock = threading.Lock()     # the file's allocated size (a write may take it to grow)
         self._pending: list = []
         self._queued = 0                       # tickets issued
         self._written = 0                      # tickets whose records are in the file
@@ -162,10 +165,27 @@ class Journal:  # pylint: disable=too-many-instance-attributes
             os.close(fd)
 
     def _room(self, extra: int) -> None:
-        """Keep at least `extra` allocated bytes after the end of the log."""
+        """Keep at least `extra` allocated bytes after the end of the log. (The syncer normally
+        stays ahead of the log, see `_grow`; this is the fallback and the start.)"""
         if self._end + extra > self._allocated:
-            self._allocated = self._end + extra + CHUNK
-            _extend(self._fd, self._allocated)
+            with self._grow_lock:
+                if self._end + extra > self._allocated:
+                    target = self._end + extra + CHUNK
+                    _extend(self._fd, target)
+                    self._allocated = target
+
+    def _grow(self) -> None:
+        """Syncer: zero-fill and flush `CHUNK` more bytes ahead of the log once less than that is
+        left, so the log never writes into pages that are dirty from the fill."""
+        if self._allocated - self._end >= CHUNK:
+            return
+        with self._sync_lock:
+            with self._grow_lock:
+                target = self._allocated + CHUNK
+                _extend(self._sync_fd, target)
+            _SYNC(self._sync_fd)
+            with self._grow_lock:
+                self._allocated = max(self._allocated, target)
 
     # --- reading (startup only) ------------------------------------------------------------
 
@@ -235,7 +255,9 @@ class Journal:  # pylint: disable=too-many-instance-attributes
                     time.sleep(0.01)
             self._fd = os.open(self.path, os.O_RDWR | getattr(os, "O_BINARY", 0))
             self._sync_fd = os.dup(self._fd)
-            self._end, self._allocated = len(blob), len(blob) + FIRST
+            self._end = len(blob)
+            with self._grow_lock:
+                self._allocated = len(blob) + FIRST
             with self._queue_lock:
                 self._queued += 1
                 self._written = self._queued
@@ -272,6 +294,7 @@ class Journal:  # pylint: disable=too-many-instance-attributes
         deadline = time.monotonic() + SYNC_LATEST
         while time.monotonic() < deadline:
             time.sleep(SYNC_QUIET)
+            self._grow()
             if self._written == seen:
                 return
             seen = self._written
@@ -279,9 +302,12 @@ class Journal:  # pylint: disable=too-many-instance-attributes
     def _syncer(self) -> None:
         try:
             while True:
+                self._grow()
                 with self._cond:
-                    while self._written == self._synced:
-                        self._cond.wait(None if self.strict else SYNC_INTERVAL)
+                    if self._written == self._synced:
+                        self._cond.wait(SYNC_INTERVAL)
+                    if self._written == self._synced:
+                        continue
                     target = self._written
                 if not self.strict:
                     self._lull(target)
