@@ -1,7 +1,7 @@
 Harness: OpenCode
-Model: nvidia/poolside/laguna-xs-2.1 (stage 1), nvidia/qwen/qwen4-35b-a3b (stage 2 onwards)
+Model: nvidia/poolside/laguna-xs-2.1 (stage 1), nvidia/qwen/qwen4-35b-a3b (stage 2–3), nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b (stage 3–4 failover)
 Provider: NVIDIA NIM (open-weight free API)
-Effort: medium
+Effort: high
 
 # Seat Mandate: Release (Final Isolated Gate & Repository Hygiene Steward)
 

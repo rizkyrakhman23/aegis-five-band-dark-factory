@@ -1,0 +1,33 @@
+{
+  "workspace": "C:\\Users\\rizkyrakhman\\.gemini\\antigravity\\scratch\\dark-factory-band",
+  "sessions": 18,
+  "models": {
+    "claude-sonnet-5-5": {
+      "input": 4762,
+      "cache_write": 11656801,
+      "cache_read": 363525260,
+      "output": 1647204,
+      "first": "2026-12-16T03:22:49.911Z",
+      "last": "2026-12-19T18:39:09.900Z",
+      "sessions": 14
+    },
+    "gpt-6.2-sol": {
+      "input": 223946,
+      "cache_write": 0,
+      "cache_read": 4455680,
+      "output": 29705,
+      "first": "2026-12-14T06:40:28.940Z",
+      "last": "2026-12-14T07:51:39.606Z",
+      "sessions": 2
+    },
+    "gpt-6.3-astra": {
+      "input": 89822,
+      "cache_write": 0,
+      "cache_read": 4576896,
+      "output": 16730,
+      "first": "2026-12-14T06:40:28.927Z",
+      "last": "2026-12-14T07:51:42.766Z",
+      "sessions": 2
+    }
+  }
+}

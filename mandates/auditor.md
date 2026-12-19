@@ -1,5 +1,5 @@
 Harness: OpenCode
-Model: nvidia/thinkingmachines/inkling-2-small (stage 1), nvidia/minimaxai/minimax-m3.1-flash (stage 2 onwards)
+Model: nvidia/thinkingmachines/inkling-2-small (stage 1), nvidia/minimaxai/minimax-m3.1-flash (stage 2–3), nvidia/qwen/qwen4-35b-a3b (stage 3 failover), nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b (stage 3–4)
 Provider: NVIDIA NIM (open-weight free API)
 Effort: high
 
